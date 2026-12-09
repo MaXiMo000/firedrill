@@ -100,6 +100,7 @@ firedrill run dump.dump --image 'pgvector/pgvector:pg{major}'  # extensions the 
 firedrill physical pgbackrest --repo DIR --target "..."      # pgBackRest / WAL-G, with PITR -- see below
 firedrill run dump.dump --json report.json # machine-readable
 firedrill run dump.dump --rto 45m          # exceeding the budget is a finding
+firedrill run dump.dump --restore-timeout 6h  # stop a hung restore: COULD NOT VERIFY, not FAIL
 firedrill run dump.dump --tier fast        # schema only, for every commit
 firedrill clean                            # remove containers left by a crash
 firedrill doctor                           # check Docker, disk and config before trusting a run
@@ -341,6 +342,7 @@ automatically, or named with `--config`.
 version: 1
 
 rto_budget: 45m
+restore_timeout: 6h   # optional; no limit unless set
 
 structure:
   reference: schema/production.txt   # committed, reviewable, diffable
@@ -398,6 +400,7 @@ tick. "Nothing asked for this" and "this passed" are different facts.
 | `EMPTY_RESTORE` | restored cleanly and contains no user tables |
 | `TARGET_UNAVAILABLE` | the restore could not be attempted |
 | `RTO_EXCEEDED` | slower than the stated budget |
+| `RESTORE_TIMED_OUT` | the restore ran past `restore_timeout`, so nothing was proved either way |
 | `FETCH_FAILED` | the artefact could not be obtained, or is not the bytes that were claimed |
 | `SOURCE_AMBIGUOUS` | a path *and* a configured source — which backup did you mean? |
 | `VOLUME_DRIFT` | a table lost more rows than the tolerance allows, against the last known-good run |

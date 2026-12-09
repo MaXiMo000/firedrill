@@ -3,6 +3,10 @@
 ## Unreleased
 
 - The release workflow runs only for version tags, not the moving `v0` tag.
+- Fixed: `rto_budget` / `--rto` was ignored for MySQL, MariaDB and SQLite backups. It now applies to every engine.
+- Fixed: a restore longer than one hour was stopped and reported as a broken backup. There is now no limit unless you set `restore_timeout` (or `--restore-timeout`), and a restore that hits it reports `RESTORE_TIMED_OUT` and COULD NOT VERIFY.
+- Fixed: `DOCKER_HOST`, `DOCKER_CONTEXT` and the Docker TLS settings were not passed to `docker run`, which broke rootless Docker and docker-in-docker CI.
+- Fixed: a container whose `docker run` timed out or failed part-way was left behind. It is now removed by name.
 
 ## 0.7.0 - 2026-11-18
 

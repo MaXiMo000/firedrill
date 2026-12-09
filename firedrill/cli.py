@@ -44,6 +44,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--rto", metavar="DURATION",
                      help="recovery-time budget, e.g. 45m. Exceeding it is a "
                           "finding, not a crash.")
+    run.add_argument("--restore-timeout", metavar="DURATION",
+                     help="stop a restore that runs longer than this, e.g. 6h, "
+                          "and report COULD NOT VERIFY (default: no limit)")
     run.add_argument("--fail-on", choices=SEVERITIES, default="high",
                      help="lowest severity that fails the run (default: high)")
     run.add_argument("--postgres", metavar="MAJOR",
@@ -213,6 +216,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise config.ConfigError(
                     f"tier {args.tier!r} is not implemented yet; "
                     f"available: {', '.join(config.IMPLEMENTED_TIERS)}")
+        if args.restore_timeout:
+            cfg = dataclasses.replace(cfg, restore_timeout=config.parse_timeout(
+                args.restore_timeout, "--restore-timeout"))
         if args.jobs is not None:
             # `if args.jobs:` would treat --jobs 0 as "not passed" -- 0 is
             # falsy, and that is exactly the value most worth catching here.

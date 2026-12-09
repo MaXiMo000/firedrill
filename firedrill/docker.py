@@ -20,6 +20,7 @@ Safety notes, because this is the module that could hurt someone:
 
 from __future__ import annotations
 
+import os
 import pathlib
 import secrets
 import shutil
@@ -50,7 +51,12 @@ class TargetError(Exception):
 TIMED_OUT = 124  # same code coreutils `timeout` uses
 
 
-def _run(args: list[str], env: dict | None = None, timeout: int = 300):
+class TimedOut(subprocess.CompletedProcess):
+    """A command stopped at its timeout. Its returncode is TIMED_OUT; the type
+    is what tells it apart from a command that exited 124 by itself."""
+
+
+def _run(args: list[str], env: dict | None = None, timeout: float | None = 300):
     """A docker command that hangs past `timeout` comes back as a failed
     command (exit 124), not an exception. Every caller already handles a
     non-zero exit as "this did not work"; an exception instead escaped the
@@ -67,7 +73,7 @@ def _run(args: list[str], env: dict | None = None, timeout: int = 300):
             timeout=timeout, env=env, check=False
         )
     except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(
+        return TimedOut(
             args, TIMED_OUT, stdout="", stderr=f"`{' '.join(args[:3])}` timed out after {timeout}s"
         )
 
@@ -171,15 +177,23 @@ class Container:
         args.append(self.image)
         return args
 
+    def _secrets(self) -> dict[str, str]:
+        """Variables `docker run` forwards by name (`-e NAME`) into the container."""
+        return {"POSTGRES_PASSWORD": self.password}
+
     def start(self) -> None:
-        args = self._run_argv()
-        env = {"PATH": _path(), "POSTGRES_PASSWORD": self.password, "HOME": _home()}
-        result = _run(args, env=env)
+        # Marked started before `docker run`: a run that times out or fails
+        # after creating the container still leaves one behind, and teardown
+        # removes it by name.
+        self.started = True
+        # The whole environment, so DOCKER_HOST, DOCKER_CONTEXT and the TLS
+        # settings reach `docker run` exactly as they reach every later
+        # `docker exec`. Only the variables named with -e enter the container.
+        result = _run(self._run_argv(), env={**os.environ, **self._secrets()})
         if result.returncode != 0:
             raise TargetError(
                 f"could not start {self.image}: {(result.stderr or '').strip()}"
             )
-        self.started = True
 
     def wait_ready(self) -> None:
         """Block until Postgres answers, or say why it never did."""
@@ -229,7 +243,7 @@ class Container:
 
     # -- use ---------------------------------------------------------------
 
-    def exec(self, argv: list[str], timeout: int = 3600, user: str = "postgres"):
+    def exec(self, argv: list[str], timeout: float | None = 3600, user: str = "postgres"):
         """Run a command inside the container, as postgres unless told otherwise.
 
         `user="root"` exists for one reason: reading the mounted dump. pg_dump
@@ -252,16 +266,6 @@ class Container:
             ["psql", "-U", "postgres", "-d", database, "-tAc", statement],
             timeout=timeout,
         )
-
-
-def _path() -> str:
-    import os
-    return os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
-
-
-def _home() -> str:
-    import os
-    return os.environ.get("HOME", "/tmp")  # noqa: S108 - HOME fallback for the docker CLI, nothing written
 
 
 def orphans() -> list[str]:

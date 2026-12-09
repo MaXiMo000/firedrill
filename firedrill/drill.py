@@ -115,7 +115,7 @@ def run(dump_path: str | pathlib.Path | None = None, *, cfg=None, **kw) -> Repor
     workdir = pathlib.Path(tempfile.mkdtemp(prefix="firedrill-"))
     cleanup_error = None
     try:
-        report = _suppress(_run(dump_path, cfg=cfg, workdir=workdir, **kw), cfg)
+        report = _suppress(_check_rto(_run(dump_path, cfg=cfg, workdir=workdir, **kw)), cfg)
     finally:
         try:
             shutil.rmtree(workdir)
@@ -541,10 +541,13 @@ def _run_mysql(report: Report, found: dict, dump_path, *, cfg, flavour: str,
         report.archive["restored_into_major"] = version
 
         started = time.monotonic()
-        code, found_errors, _ = mysql.restore(container, found["gzipped"])
-        report.verified = True
+        code, found_errors, _ = mysql.restore(container, found["gzipped"],
+                                              timeout=cfg.restore_timeout)
         report.findings.extend(found_errors)
         stage("restore").seconds = time.monotonic() - started
+        if _timed_out(found_errors):
+            return _stop_timed_out(report, stage("restore"), began)
+        report.verified = True
         stage("restore").status = FAILED if found_errors else OK
         stage("restore").detail = f"exit {code}"
 
@@ -717,6 +720,35 @@ def _is_older(target: str, source: str) -> bool:
         return parts(target) < parts(source)
     except (ValueError, AttributeError):
         return False
+
+
+def _timed_out(findings: list[Finding]) -> bool:
+    return any(f.rule == "RESTORE_TIMED_OUT" for f in findings)
+
+
+def _stop_timed_out(report: Report, restore: Stage, began: float) -> Report:
+    """A restore stopped part-way leaves a partial database: the later rungs
+    would measure firedrill's limit, not the backup, so none of them run."""
+    restore.status = NOT_RUN
+    restore.detail = "timed out"
+    report.total_seconds = time.monotonic() - began
+    return report
+
+
+def _check_rto(report: Report) -> Report:
+    """Applied once, in run(), so the budget holds for every engine's path.
+    Only a restore that happened has a duration worth comparing."""
+    budget = report.rto_budget
+    if report.verified and budget is not None and report.total_seconds > budget:
+        report.findings.append(Finding(
+            stage="restore", rule="RTO_EXCEEDED", severity="medium",
+            message=f"the drill took {report.total_seconds:.1f}s against a stated "
+                    f"budget of {budget:.0f}s",
+            fix="Either the budget is wrong or the restore is getting slower. "
+                "Both are worth knowing before an outage rather than during one.",
+            evidence="",
+        ))
+    return report
 
 
 def _suppress(report: Report, cfg) -> Report:
@@ -1010,9 +1042,12 @@ def _run(dump_path: str | pathlib.Path | None = None, *, flavour: str = "",
         # -- restore -------------------------------------------------------
         result = restore_stage.run_restore(container, jobs=cfg.jobs, tier=cfg.tier,
                                            tables=cfg.sample_tables, plain=plain,
-                                           gzipped=header.gzipped)
+                                           gzipped=header.gzipped,
+                                           timeout=cfg.restore_timeout)
         report.findings.extend(result.findings)
         stage("restore").seconds = result.seconds
+        if _timed_out(result.findings):
+            return _stop_timed_out(report, stage("restore"), began)
         stage("restore").status = OK if result.exit_code == 0 else FAILED
         stage("restore").detail = (
             f"exit {result.exit_code}"
@@ -1136,16 +1171,6 @@ def _run(dump_path: str | pathlib.Path | None = None, *, flavour: str = "",
         container.teardown()
 
     report.total_seconds = time.monotonic() - began
-
-    if rto_budget is not None and report.total_seconds > rto_budget:
-        report.findings.append(Finding(
-            stage="restore", rule="RTO_EXCEEDED", severity="medium",
-            message=f"the drill took {report.total_seconds:.1f}s against a stated "
-                    f"budget of {rto_budget:.0f}s",
-            fix="Either the budget is wrong or the restore is getting slower. "
-                "Both are worth knowing before an outage rather than during one.",
-            evidence="",
-        ))
     return report
 
 

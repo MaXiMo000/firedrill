@@ -222,17 +222,6 @@ class PhysicalContainer(docker.Container):
             args += ["-v", f"{self.repo}:{REPO_MOUNT}:ro"]
         return args + ["--entrypoint", "bash", self.image, "-c", self.script]
 
-    def start(self) -> None:
-        # The base class hands docker a minimal environment; the pass-through
-        # variables have to be in it for `-e NAME` to carry them.
-        extra = {k: v for k, v in os.environ.items() if k.startswith(_PASS_THROUGH)}
-        env = {"PATH": docker._path(), "POSTGRES_PASSWORD": self.password,
-               "HOME": docker._home(), **extra}
-        result = docker._run(self._run_argv(), env=env)
-        if result.returncode != 0:
-            raise docker.TargetError(f"could not start {self.image}: {(result.stderr or '').strip()}")
-        self.started = True
-
 
 def script_for(tool: str, *, repo: bool, stanza: str | None, backup: str | None,
                target: str | None) -> str:
