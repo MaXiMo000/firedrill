@@ -2792,7 +2792,8 @@ def test_the_step_that_reads_the_backup_runs_as_root():
     # inline or already inside the argv list it was appended to.
     restoring = [c for c in calls
                  if "DUMP_PATH" in c or c.strip().startswith(("base", "argv"))]
-    check("the restore reads the dump", len(restoring) >= 3, True)
+    # Every pg_restore pass goes through one call; plain SQL has the other.
+    check("the restore reads the dump", len(restoring) >= 2, True)
     for call in restoring:
         check("every pg_restore call runs as root", 'user="root"' in call, True)
 
@@ -2972,6 +2973,143 @@ def test_sqlite_empty_database_is_smoke_empty():
         conn.execute("pragma user_version = 1")  # writes a header, no tables
         conn.close()
         check("sqlite: empty database", _rules(drill.run(db)), ["SMOKE_EMPTY"])
+
+
+# ------------------------------------------------ budgets, daemons, limits --
+
+def test_rto_budget_applies_to_every_engine():
+    """The budget was checked at the end of the Postgres path only, so a SQLite
+    or MySQL drill passed whatever its budget said."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = _sqlite_db(pathlib.Path(tmp) / "app.db")
+        over = drill.run(db, rto_budget=0.0)
+        within = drill.run(db, rto_budget=3600.0)
+    check("sqlite: over budget is a finding", _rules(over), ["RTO_EXCEEDED"])
+    check("sqlite: within budget is silent", _rules(within), [])
+
+
+def test_docker_run_reaches_the_same_daemon_as_exec():
+    """`docker run` once got a hand-built environment without DOCKER_HOST or
+    DOCKER_CONTEXT, while `docker exec` inherited them: rootless Docker and
+    docker-in-docker started the container on one daemon and queried another."""
+    from firedrill import mysql
+    seen = []
+
+    def fake(args, env=None, timeout=300):
+        seen.append((args, env))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    with mock.patch.dict(docker.os.environ, {"DOCKER_HOST": "tcp://dind:2375"}), \
+            mock.patch.object(docker, "_run", fake):
+        pg = docker.Container("16")
+        pg.start()
+        my = mysql.MySQLContainer("mysql", "8.4", pathlib.Path(__file__))
+        my.start()
+    (pg_args, pg_env), (my_args, my_env) = seen
+    check("postgres: DOCKER_HOST reaches docker run", pg_env.get("DOCKER_HOST"), "tcp://dind:2375")
+    check("postgres: password in the environment", pg_env.get("POSTGRES_PASSWORD"), pg.password)
+    check("postgres: password not in argv", pg.password in " ".join(pg_args), False)
+    check("mysql: DOCKER_HOST reaches docker run", my_env.get("DOCKER_HOST"), "tcp://dind:2375")
+    check("mysql: both root passwords in the environment",
+          (my_env.get("MYSQL_ROOT_PASSWORD"), my_env.get("MARIADB_ROOT_PASSWORD")),
+          (my.password, my.password))
+    check("mysql: password not in argv", my.password in " ".join(my_args), False)
+
+
+def test_a_failed_docker_run_still_removes_its_container():
+    """A `docker run` that times out or fails after creating the container used
+    to skip teardown, leaving a container with the backup mounted."""
+    calls = []
+
+    def fake(args, env=None, timeout=300):
+        calls.append(args[1])
+        return subprocess.CompletedProcess(args, 125 if args[1] == "run" else 0, "", "boom")
+
+    with mock.patch.object(docker, "_run", fake):
+        failed = docker.Container("16")
+        try:
+            failed.start()
+        except docker.TargetError:
+            pass
+        failed.teardown()
+        check("a failed run is removed by name", calls, ["run", "rm"])
+        calls.clear()
+        docker.Container("16").teardown()
+        check("a container never started touches no daemon", calls, [])
+
+
+class _TimingOut:
+    """A container whose restore command runs out of time (or, with
+    `natural`, exits 124 on its own)."""
+
+    def __init__(self, natural: bool = False):
+        self.natural = natural
+        self.limits = []
+
+    def exec(self, argv, timeout=3600, user="postgres"):
+        if argv[0] == "createdb":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        self.limits.append(timeout)
+        if self.natural:
+            return subprocess.CompletedProcess(argv, docker.TIMED_OUT, "", "")
+        return docker.TimedOut(argv, docker.TIMED_OUT, stdout="", stderr="timed out")
+
+
+def test_a_restore_past_its_limit_is_unverified_not_failed():
+    """Restores were cut at a fixed hour and the cut read as a broken backup."""
+    from firedrill import mysql
+    for label, kw in (("custom", {}), ("plain", {"plain": True}),
+                      ("sample", {"tier": "sample", "tables": ("a", "b")})):
+        box = _TimingOut()
+        result = restore.run_restore(box, timeout=60, **kw)
+        check(f"{label}: timed out", [f.rule for f in result.findings], ["RESTORE_TIMED_OUT"])
+        check(f"{label}: one pass, within the limit",
+              (len(box.limits), 0 < box.limits[0] <= 60), (1, True))
+    natural = restore.run_restore(_TimingOut(natural=True), timeout=60)
+    check("a command that exits 124 itself is not a timeout",
+          "RESTORE_TIMED_OUT" in [f.rule for f in natural.findings], False)
+    unlimited = _TimingOut(natural=True)
+    restore.run_restore(unlimited)
+    check("no limit by default", unlimited.limits, [None])
+
+    my = mysql.MySQLContainer("mysql", "8.4", pathlib.Path(__file__))
+    my.exec = _TimingOut().exec
+    _, found, _ = mysql.restore(my, gzipped=False, timeout=60)
+    check("mysql: timed out", [f.rule for f in found], ["RESTORE_TIMED_OUT"])
+
+
+def test_a_timed_out_restore_stops_the_drill_unverified():
+    timed_out = restore.RestoreResult(
+        exit_code=docker.TIMED_OUT, seconds=60.0, stderr="", errors_ignored=0,
+        findings=[restore.timed_out_finding(60)])
+    served = subprocess.CompletedProcess([], 0, "16.4\n", "")
+    with tempfile.TemporaryDirectory() as tmp:
+        dump = pathlib.Path(tmp) / "whole.sql"
+        dump.write_text(_PLAIN)
+        with mock.patch.object(docker, "docker_available", return_value=(True, "29")), \
+                mock.patch.object(docker.Container, "start"), \
+                mock.patch.object(docker.Container, "wait_ready"), \
+                mock.patch.object(docker.Container, "teardown") as teardown, \
+                mock.patch.object(docker.Container, "sql", return_value=served), \
+                mock.patch.object(restore, "run_restore", return_value=timed_out):
+            report = drill.run(dump, rto_budget=0.0)
+    check("not verified", (report.verified, report.exit_code), (False, 1))
+    check("only the timeout is reported", _rules(report), ["RESTORE_TIMED_OUT"])
+    check("restore did not run to the end", report.stage("restore").status, drill.NOT_RUN)
+    check("later rungs did not run", report.stage("smoke").status, drill.NOT_RUN)
+    check("the container was still removed", teardown.called, True)
+
+
+def test_restore_timeout_setting():
+    cfg = config.loads("version: 1\nrestore_timeout: 6h\n")
+    check("read as seconds", cfg.restore_timeout, 21600.0)
+    check("unset means no limit", config.loads("version: 1\ntier: full\n").restore_timeout, None)
+    for bad in ("0", "-5m"):
+        try:
+            config.loads(f"version: 1\nrestore_timeout: {bad}\n")
+            check(f"{bad} refused", "accepted", "refused")
+        except config.ConfigError:
+            check(f"{bad} refused", "refused", "refused")
 
 
 def main() -> int:

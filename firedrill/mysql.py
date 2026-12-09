@@ -19,6 +19,7 @@ import re
 
 from . import docker
 from .finding import Finding
+from .restore import timed_out_finding
 
 _HEAD = re.compile(r"^-- (MySQL|MariaDB) dump ")
 _SERVER = re.compile(r"^-- Server version\s+(\d+)\.(\d+)\.\d+(-MariaDB)?", re.M)
@@ -115,15 +116,10 @@ class MySQLContainer(docker.Container):
                 "-e", "MYSQL_ROOT_PASSWORD", "-e", "MARIADB_ROOT_PASSWORD",
                 "-v", f"{self.dump}:{docker.DUMP_PATH}:ro", self.image]
 
-    def start(self) -> None:
-        env = {"PATH": docker._path(), "HOME": docker._home(),
-               "MYSQL_ROOT_PASSWORD": self.password, "MARIADB_ROOT_PASSWORD": self.password}
-        result = docker._run(self._run_argv(), env=env)
-        if result.returncode != 0:
-            raise docker.TargetError(f"could not start {self.image}: {(result.stderr or '').strip()}")
-        self.started = True
+    def _secrets(self) -> dict[str, str]:
+        return {"MYSQL_ROOT_PASSWORD": self.password, "MARIADB_ROOT_PASSWORD": self.password}
 
-    def shell(self, script: str, timeout: int = 3600):
+    def shell(self, script: str, timeout: float | None = 3600):
         """A command with the client's password in MYSQL_PWD, read inside the
         container from its own environment -- never through argv."""
         # Exported, not prefixed: a prefix applies only to the first command
@@ -152,10 +148,14 @@ class MySQLContainer(docker.Container):
                           timeout=timeout)
 
 
-def restore(container: MySQLContainer, gzipped: bool) -> tuple[int, list[Finding], str]:
+def restore(container: MySQLContainer, gzipped: bool,
+            timeout: float | None = None) -> tuple[int, list[Finding], str]:
     reader = "gunzip -c" if gzipped else "cat"
     result = container.shell(
-        f"{reader} {docker.DUMP_PATH} | {container._cmd('mysql')} -h127.0.0.1 -uroot")
+        f"{reader} {docker.DUMP_PATH} | {container._cmd('mysql')} -h127.0.0.1 -uroot",
+        timeout=timeout)
+    if isinstance(result, docker.TimedOut):
+        return result.returncode, [timed_out_finding(timeout)], ""
     stderr = "\n".join(line for line in (result.stderr or "").splitlines()
                        if "Using a password on the command line" not in line)
     findings = []
