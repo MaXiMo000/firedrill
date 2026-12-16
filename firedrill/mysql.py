@@ -204,9 +204,11 @@ def check_tables(container: MySQLContainer, databases: list[str]) -> list[Findin
     if not databases:
         return []
     listed = container.sql(
-        "select concat('`', table_schema, '`.`', table_name, '`') from information_schema.tables "
+        "select concat('`', replace(table_schema, '`', '``'), '`.`', "
+        "replace(table_name, '`', '``'), '`') from information_schema.tables "
         f"where table_type = 'BASE TABLE' and table_schema in {tuple(databases) + ('',)}")
-    tables = [t for t in (listed.stdout or "").split() if t]
+    # One name per line: a name can hold a space (Northwind's `order details`).
+    tables = [t for t in (listed.stdout or "").splitlines() if t]
     if listed.returncode != 0:
         return [Finding(stage="integrity", rule="TABLE_CHECK_UNRUNNABLE", severity="high",
                         message="could not list the restored tables",

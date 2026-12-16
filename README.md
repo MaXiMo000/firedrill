@@ -98,12 +98,12 @@ firedrill run s3://backups/pg/daily/       # the newest object under a prefix
 firedrill run --live DATABASE_URL --keep backups/   # dump a running database now, prove it restores
 firedrill run dump.dump --image 'pgvector/pgvector:pg{major}'  # extensions the stock image lacks
 firedrill physical pgbackrest --repo DIR --target "..."      # pgBackRest / WAL-G, with PITR -- see below
-firedrill run dump.dump --json report.json # machine-readable
+firedrill run dump.dump --json report.json # machine-readable (`--json -`: stdout, nothing else on it)
 firedrill run dump.dump --rto 45m          # exceeding the budget is a finding
 firedrill run dump.dump --restore-timeout 6h  # stop a hung restore: COULD NOT VERIFY, not FAIL
 firedrill run dump.dump --tier fast        # schema only, for every commit
 firedrill clean                            # remove containers left by a crash
-firedrill doctor                           # check Docker, disk and config before trusting a run
+firedrill doctor                           # check Docker, DOCKER_HOST, disk and config before trusting a run
 ```
 
 Exit code is `0` only when the restore genuinely ran and produced no finding at

@@ -4,7 +4,7 @@
 # is still `pip install firedrill` and the action is still
 # `MaXiMo000/firedrill@v0`.
 name: Postgres firedrill
-description: Restore a Postgres backup into a disposable container and prove it is usable.
+description: Restore a PostgreSQL, MySQL, MariaDB or SQLite backup into a disposable container and prove it is usable.
 author: MaXiMo000
 
 branding:
@@ -14,8 +14,9 @@ branding:
 inputs:
   dump:
     description: >-
-      Path to a pg_dump custom-format archive. Omit when firedrill.yml defines
-      a source; giving both is refused rather than guessed at.
+      The backup: a pg_dump archive or directory, a plain SQL or mysqldump
+      file, a SQLite database, or s3://bucket/key. Omit when firedrill.yml
+      defines a source; giving both is refused rather than guessed at.
     required: false
     default: ""
   live:

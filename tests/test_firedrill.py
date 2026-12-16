@@ -453,6 +453,26 @@ def test_mysql_and_mariadb_dumps_are_recognised():
         check("a Postgres dump is not MySQL", mysql.detect(tmp / "pg.sql"), None)
 
 
+def test_mysql_table_names_are_read_whole():
+    """Split on whitespace, Northwind's `order details` reached CHECK TABLE as
+    `shop`.`order and details`, and the check reported tables that do not exist."""
+    from firedrill import mysql
+    box = mysql.MySQLContainer("mysql", "8.4", pathlib.Path(__file__))
+    asked = []
+
+    def sql(statement, database="mysql", timeout=300):
+        asked.append(statement)
+        listed = statement.startswith("select concat")
+        out = "`shop`.`order details`\n`shop`.`odd``name`\n" if listed else \
+            "shop.order details\tcheck\tstatus\tOK\nshop.odd`name\tcheck\tstatus\tOK\n"
+        return subprocess.CompletedProcess([], 0, out, "")
+
+    box.sql = sql
+    check("a clean check finds nothing", mysql.check_tables(box, ["shop"]), [])
+    check("each name reaches CHECK TABLE whole", asked[-1],
+          "check table `shop`.`order details`, `shop`.`odd``name`")
+
+
 def test_integration_mysql_dump_restores_and_truncation_is_caught():
     """Against a real mysql:8.4. The truncated copy ends on a statement
     boundary, which the mysql client restores with exit 0 -- only the
@@ -853,7 +873,7 @@ def test_doctor_checks_the_things_run_assumes_and_never_reports():
     else to read."""
     checks = drill.doctor_checks()
     names = {name for name, _, _ in checks}
-    for expected in ("docker", "scratch disk space", "scratch dir writable",
+    for expected in ("docker", "DOCKER_HOST", "scratch disk space", "scratch dir writable",
                       "firedrill.yml"):
         check(f"doctor checks {expected}", expected in names, True)
     # This sandbox's own temp dir is real and writable -- if it were not,
@@ -863,16 +883,53 @@ def test_doctor_checks_the_things_run_assumes_and_never_reports():
 
 
 def test_doctor_says_how_to_fix_each_failure():
-    fix = drill.doctor_fix
+    def fix(name, detail, platform=sys.platform, docker_host=""):
+        return drill.doctor_fix(name, detail, platform, docker_host)
     check("docker missing", "get-docker" in fix("docker", "the `docker` command is not on PATH"), True)
     check("daemon down on linux", "systemctl" in fix("docker", "cannot connect", "linux"), True)
     check("daemon down on windows", "Docker Desktop" in fix("docker", "cannot connect", "win32"), True)
+    # Starting the local daemon does nothing for a DOCKER_HOST pointing elsewhere.
+    check("daemon down behind DOCKER_HOST", "unset DOCKER_HOST" in fix(
+        "docker", "cannot connect", "linux", "tcp://docker:2375"), True)
+    check("a malformed DOCKER_HOST", "tcp://HOST:PORT" in fix("DOCKER_HOST", "'docker:2375'"), True)
     check("windows containers", "Linux containers" in fix(
         "docker", "the docker daemon is in windows-container mode"), True)
     check("socket permission", "usermod" in fix(
         "docker", "permission denied while trying to connect"), True)
     check("disk on windows names TEMP", "TEMP" in fix("scratch disk space", "0.1 GiB free", "win32"), True)
     check("config", "--no-config" in fix("firedrill.yml", "bad key"), True)
+
+
+def test_doctor_names_the_daemon_docker_host_points_at():
+    """Rootless Docker and docker-in-docker CI are where firedrill most often
+    talks to a daemon other than the one the user pictures."""
+    check("unset", drill._docker_host_check(""), ("DOCKER_HOST", True, "not set: the local daemon"))
+    rootless = drill._docker_host_check("unix:///run/user/1000/docker.sock")
+    check("a socket", rootless, ("DOCKER_HOST", True, "unix:///run/user/1000/docker.sock"))
+    name, ok, detail = drill._docker_host_check("tcp://docker:2375")
+    check("docker-in-docker: the path must exist on that daemon",
+          (ok, "path must exist there too" in detail), (True, True))
+    for bad in ("docker:2375", "http://docker:2375"):
+        check(f"{bad} is refused", drill._docker_host_check(bad)[1], False)
+
+
+def test_json_to_stdout_is_all_that_is_on_stdout():
+    """`--json -` is for a pipe into jq. The table, and the line naming the
+    firedrill.yml it found, printed ahead of the JSON made it unparseable."""
+    import contextlib
+    from firedrill.cli import main
+    with tempfile.TemporaryDirectory() as tmp:
+        db = _sqlite_db(pathlib.Path(tmp) / "app.db")
+        found = pathlib.Path(tmp) / "firedrill.yml"
+        found.write_text("version: 1\n")
+        out = io.StringIO()
+        with mock.patch.object(config, "find", return_value=found), contextlib.redirect_stdout(out):
+            code = main(["run", str(db), "--json", "-"])
+    try:
+        parsed = json.loads(out.getvalue())
+    except ValueError:
+        parsed = {"unparseable": out.getvalue()[:80]}
+    check("stdout is one JSON document", (code, parsed.get("ok")), (0, True))
 
 
 def test_command_output_is_decoded_as_utf8_on_every_platform():

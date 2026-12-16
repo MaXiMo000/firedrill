@@ -9,6 +9,7 @@ a restore genuinely happened, and the exit code honours it.
 from __future__ import annotations
 
 import dataclasses
+import os
 import pathlib
 import shutil
 import sys
@@ -1194,6 +1195,7 @@ def doctor_checks() -> list[tuple[str, bool, str]]:
 
     usable, why = docker.docker_available()
     checks.append(("docker", usable, why))
+    checks.append(_docker_host_check(os.environ.get("DOCKER_HOST", "")))
 
     scratch = pathlib.Path(tempfile.gettempdir())
     try:
@@ -1225,11 +1227,28 @@ def doctor_checks() -> list[tuple[str, bool, str]]:
     return checks
 
 
-def doctor_fix(name: str, detail: str, platform: str = sys.platform) -> str:
+def _docker_host_check(host: str) -> tuple[str, bool, str]:
+    """Which daemon firedrill is pointed at. A daemon reached over tcp:// or
+    ssh:// -- docker-in-docker, a remote host -- bind-mounts the backup from
+    its own filesystem, which is the usual reason a CI restore cannot see it."""
+    scheme = host.partition("://")[0] if "://" in host else ""
+    if not host:
+        return "DOCKER_HOST", True, "not set: the local daemon"
+    if scheme not in ("unix", "npipe", "fd", "tcp", "ssh"):
+        return "DOCKER_HOST", False, f"{host!r} is not a docker endpoint"
+    if scheme in ("tcp", "ssh"):
+        return ("DOCKER_HOST", True, f"{host}: that daemon mounts the backup from its own "
+                                     "filesystem, so the path must exist there too")
+    return "DOCKER_HOST", True, host
+
+
+def doctor_fix(name: str, detail: str, platform: str = sys.platform,
+               docker_host: str | None = None) -> str:
     """What to do about a failed doctor check, in one line. A diagnosis a
     first-time user cannot act on is where most of them give up."""
     d = detail.lower()
     temp_var = "TEMP" if platform.startswith("win") else "TMPDIR"
+    docker_host = os.environ.get("DOCKER_HOST", "") if docker_host is None else docker_host
     if name == "docker":
         if "not on path" in d:
             return "install Docker: https://docs.docker.com/get-docker/"
@@ -1239,6 +1258,9 @@ def doctor_fix(name: str, detail: str, platform: str = sys.platform) -> str:
         if "permission denied" in d:
             return ("add yourself to the docker group: sudo usermod -aG docker $USER, "
                     "then log out and back in")
+        if docker_host:
+            return (f"DOCKER_HOST points at {docker_host}: start that daemon or fix the "
+                    "address, or unset DOCKER_HOST to use the local one")
         if platform.startswith("linux"):
             return "start the daemon: sudo systemctl start docker"
         return "start Docker Desktop and wait until the engine is running, then re-run"
@@ -1247,6 +1269,9 @@ def doctor_fix(name: str, detail: str, platform: str = sys.platform) -> str:
                 "at a disk with more room")
     if name == "scratch dir writable":
         return f"point {temp_var} at a directory you can write to"
+    if name == "DOCKER_HOST":
+        return ("unset it for the local daemon, or set unix:///path/to/docker.sock, "
+                "tcp://HOST:PORT or ssh://USER@HOST")
     if name == "firedrill.yml":
         return "fix the setting named above, or run with --no-config"
     return ""
