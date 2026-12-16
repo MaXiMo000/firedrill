@@ -7,6 +7,7 @@
 - Fixed: a restore longer than one hour was stopped and reported as a broken backup. There is now no limit unless you set `restore_timeout` (or `--restore-timeout`), and a restore that hits it reports `RESTORE_TIMED_OUT` and COULD NOT VERIFY.
 - Fixed: `DOCKER_HOST`, `DOCKER_CONTEXT` and the Docker TLS settings were not passed to `docker run`, which broke rootless Docker and docker-in-docker CI.
 - Fixed: a container whose `docker run` timed out or failed part-way was left behind. It is now removed by name.
+- Fixed: on Python 3.10, `firedrill physical walg` crashed reading a WAL-G backup's finish time (`19:34:19.45172Z`), and so did recovery targets with a short fraction or a `+0530` offset. Times are now read the same on every supported Python, and a stop sentinel with no readable finish time is reported as COULD NOT VERIFY.
 
 ## 0.7.0 - 2026-11-18
 

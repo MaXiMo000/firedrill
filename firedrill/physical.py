@@ -59,16 +59,28 @@ class TargetBeforeBackup(PhysicalError):
     moment than the one asked for. Decided here, from the repository."""
 
 
+# A recovery target (pitr.check_target's shape) or a WAL-G FinishTime, which is
+# Go's RFC 3339: 1 to 9 fractional digits, trailing zeros trimmed.
+_MOMENT = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?"
+                     r" ?(Z|[+-]\d{2}(?::?\d{2})?)?$")
+
+
 def parse_target(target: str) -> dt.datetime:
-    """A validated target as an aware datetime; no offset means UTC, which
-    is the restore container's zone."""
-    text = target.strip().replace(" ", "T", 1)
-    if re.search(r"[+-]\d\d$", text):
-        text += ":00"
-    elif text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    moment = dt.datetime.fromisoformat(text)
-    return moment if moment.tzinfo else moment.replace(tzinfo=dt.timezone.utc)
+    """A timestamp as an aware datetime; no offset means UTC, which is the
+    restore container's zone. Rewritten into the one form Python 3.10's
+    fromisoformat accepts (6 fractional digits, +HH:MM): it rejects Z,
+    +HHMM and any other number of digits, which later versions take."""
+    match = _MOMENT.match(target.strip())
+    if match is None:
+        raise ValueError(f"not a timestamp: {target!r}")
+    day, clock, fraction, offset = match.groups()
+    if offset in (None, "Z"):
+        offset = "+00:00"
+    elif len(offset) == 3:
+        offset += ":00"
+    elif ":" not in offset:
+        offset = f"{offset[:3]}:{offset[3:]}"
+    return dt.datetime.fromisoformat(f"{day}T{clock}.{(fraction or '')[:6]:0<6}{offset}")
 
 
 # -- reading the repository ------------------------------------------------
@@ -147,7 +159,10 @@ def walg_backup(repo: pathlib.Path, name: str | None, before=None) -> dict:
 
 
 def _finish(meta: dict) -> dt.datetime:
-    return dt.datetime.fromisoformat(meta["FinishTime"].replace("Z", "+00:00"))
+    try:
+        return parse_target(meta["FinishTime"])
+    except (KeyError, TypeError, AttributeError, ValueError):
+        raise PhysicalError(f"a WAL-G stop sentinel has no readable FinishTime: {meta!r:.200}") from None
 
 
 # -- the container ---------------------------------------------------------

@@ -307,6 +307,44 @@ def test_physical_reads_the_backup_from_the_repository():
                 pass
 
 
+def test_physical_reads_walg_and_target_times_on_every_python():
+    """WAL-G writes Go's RFC 3339 with trailing zeros trimmed, so a FinishTime
+    has 1 to 9 fractional digits. Python 3.10's fromisoformat takes exactly 3
+    or 6, and the WAL-G path crashed on '19:34:19.45172Z' there."""
+    import datetime as dt
+    from firedrill import physical
+    utc = dt.timezone.utc
+    india = dt.timezone(dt.timedelta(hours=5, minutes=30))
+    for text, expected in (
+        ("2026-11-30T19:34:19.45172Z", dt.datetime(2026, 11, 30, 19, 34, 19, 451720, utc)),
+        ("2026-11-30T19:34:19.123456789Z", dt.datetime(2026, 11, 30, 19, 34, 19, 123456, utc)),
+        ("2026-11-30T19:34:19Z", dt.datetime(2026, 11, 30, 19, 34, 19, tzinfo=utc)),
+        ("2026-11-30 19:34:19.5+05:30", dt.datetime(2026, 11, 30, 19, 34, 19, 500000, india)),
+        ("2026-11-30 19:34:19 +0530", dt.datetime(2026, 11, 30, 19, 34, 19, tzinfo=india)),
+        ("2026-11-30 19:34:19-07", dt.datetime(2026, 11, 30, 19, 34, 19,
+                                               tzinfo=dt.timezone(dt.timedelta(hours=-7)))),
+        ("2026-11-30 19:34:19", dt.datetime(2026, 11, 30, 19, 34, 19, tzinfo=utc)),
+    ):
+        check(f"read {text!r}", physical.parse_target(text), expected)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        walg = pathlib.Path(tmp) / "basebackups_005"
+        walg.mkdir()
+        sentinel = walg / "base_000000010000000000000003_backup_stop_sentinel.json"
+        sentinel.write_text('{"PgVersion":170002,"FinishTime":"2026-11-30T19:34:19.45172Z"}')
+        check("a 5-digit FinishTime is read", physical.walg_backup(pathlib.Path(tmp), None)["finished"],
+              dt.datetime(2026, 11, 30, 19, 34, 19, 451720, utc))
+        # Unreadable metadata is a backup that cannot be verified, not a traceback.
+        for bad in ('{"PgVersion":170002}', '{"PgVersion":170002,"FinishTime":"yesterday"}',
+                    '{"PgVersion":170002,"FinishTime":17}'):
+            sentinel.write_text(bad)
+            try:
+                physical.walg_backup(pathlib.Path(tmp), None)
+                check(f"refused: {bad}", "accepted", "PhysicalError")
+            except physical.PhysicalError:
+                check(f"refused: {bad}", "PhysicalError", "PhysicalError")
+
+
 def test_physical_never_archives_into_the_repository_it_checks():
     """A restored data directory carries production's archive_command."""
     from firedrill import physical
