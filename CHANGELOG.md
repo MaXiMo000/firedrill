@@ -1,20 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 - 2026-12-15
 
-- The release workflow runs only for version tags, not the moving `v0` tag.
-- Fixed: `rto_budget` / `--rto` was ignored for MySQL, MariaDB and SQLite backups. It now applies to every engine.
-- Fixed: a restore longer than one hour was stopped and reported as a broken backup. There is now no limit unless you set `restore_timeout` (or `--restore-timeout`), and a restore that hits it reports `RESTORE_TIMED_OUT` and COULD NOT VERIFY.
-- Fixed: `DOCKER_HOST`, `DOCKER_CONTEXT` and the Docker TLS settings were not passed to `docker run`, which broke rootless Docker and docker-in-docker CI.
-- Fixed: a container whose `docker run` timed out or failed part-way was left behind. It is now removed by name.
 - Security: a backup is now treated as untrusted input. Restore containers drop every capability but the five the images' entrypoints use and run with `no-new-privileges`; restores from files (dumps, PITR, local pgBackRest and WAL-G repositories) run with no network and receive no cloud credentials. psql restores plain dumps as `postgres` instead of root, in restricted mode under a per-run key where psql supports it, so a dump's `\!` is refused; the MySQL and MariaDB clients get `--system-command=OFF` / `--sandbox` where supported. Backups are mounted with `--mount`, so a path containing `:` works.
 - Security: the GitHub Action passes its inputs to its shell steps as environment variables. They were pasted into the script text, so an input built from untrusted data (a branch name, a PR title) could run commands: `dump: backup-$(...).dump` executed the `$(...)`.
+- Fixed: `DOCKER_HOST`, `DOCKER_CONTEXT` and the Docker TLS settings were not passed to `docker run`, which broke rootless Docker and docker-in-docker CI.
+- Fixed: a restore longer than one hour was stopped and reported as a broken backup. There is now no limit unless you set `restore_timeout` (or `--restore-timeout`), and a restore that hits it reports `RESTORE_TIMED_OUT` and COULD NOT VERIFY.
+- Fixed: `rto_budget` / `--rto` was ignored for MySQL, MariaDB and SQLite backups. It now applies to every engine.
+- Fixed: a container whose `docker run` timed out or failed part-way was left behind. It is now removed by name.
+- Fixed: on Python 3.10, `firedrill physical walg` crashed reading a WAL-G backup's finish time (`19:34:19.45172Z`), and so did recovery targets with a short fraction or a `+0530` offset. Times are now read the same on every supported Python, and a stop sentinel with no readable finish time is reported as COULD NOT VERIFY.
+- Fixed: a MySQL or MariaDB table whose name holds a space (Northwind's `order details`) reached `CHECK TABLE` split in two and was reported as missing.
 - Fixed: the Action's `version` input installed nothing: it built `firedrill==X[s3]`, which pip rejects. It now installs `firedrill[s3]==X`.
+- The release workflow runs only for version tags, not the moving `v0` tag.
 - `--json -` implies `--quiet`, so stdout holds the JSON report and nothing else.
 - `firedrill doctor` names the daemon `DOCKER_HOST` points at, warns that a `tcp://` or `ssh://` daemon (docker-in-docker) mounts the backup from its own filesystem, and refuses a malformed value.
-- Fixed: a MySQL or MariaDB table whose name holds a space (Northwind's `order details`) reached `CHECK TABLE` split in two and was reported as missing.
 - The Docker image's base, `python:3.13-slim`, is pinned by digest.
-- Fixed: on Python 3.10, `firedrill physical walg` crashed reading a WAL-G backup's finish time (`19:34:19.45172Z`), and so did recovery targets with a short fraction or a `+0530` offset. Times are now read the same on every supported Python, and a stop sentinel with no readable finish time is reported as COULD NOT VERIFY.
+- CI type-checks the package with mypy and measures branch coverage on the Linux jobs, where every container test runs.
 
 ## 0.7.0 - 2026-11-18
 
