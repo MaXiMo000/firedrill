@@ -1195,11 +1195,7 @@ def test_action_shell_scripts_are_valid_bash():
     steps = [s for s in action["runs"]["steps"] if s.get("shell") == "bash"]
     check("the action has bash steps", len(steps) >= 3, True)
     for step in steps:
-        # GitHub expressions are not bash; substitute a literal so the shell
-        # sees the shape of the script rather than the templating.
-        import re
-        script = re.sub(r"\$\{\{[^}]*\}\}", "x", step["run"])
-        result = subprocess.run(["bash", "-n"], input=script,
+        result = subprocess.run(["bash", "-n"], input=step["run"],
                                 capture_output=True, text=True)
         check(f"{step.get('name', '?')!r} parses",
               (result.returncode, result.stderr.strip()), (0, ""))
@@ -1208,6 +1204,43 @@ def test_action_shell_scripts_are_valid_bash():
     terminators = [l for l in drill_step["run"].splitlines() if l.strip() == "PY"]
     check("the heredoc terminator survives at column 0",
           terminators and terminators[0] == "PY", True)
+
+    # Run it, with a stub firedrill: an input holding shell syntax arrives as
+    # one argument and runs nothing.
+    import os
+    hostile = '"; touch pwned; echo "$(touch pwned2)'
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        stub = tmp / "firedrill"
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > args.txt\n')
+        stub.chmod(0o755)
+        env = {**{name: "" for name in drill_step["env"]},
+               "INPUT_DUMP": hostile, "INPUT_FAIL_ON": "high",
+               "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}",
+               "GITHUB_OUTPUT": str(tmp / "output")}
+        subprocess.run(["bash", "-c", drill_step["run"]], cwd=tmp, env=env,
+                       capture_output=True, text=True)
+        argv = (tmp / "args.txt").read_text().splitlines() if (tmp / "args.txt").exists() else None
+        check("a hostile input is one argument", argv, ["run", hostile, "--fail-on", "high"])
+        check("and runs nothing", sorted(p.name for p in tmp.glob("pwned*")), [])
+
+
+def test_action_inputs_reach_scripts_only_through_env():
+    """GitHub pastes `${{ inputs.x }}` into a script's text before bash parses
+    it, so an input holding `"; curl ... | sh; "` would run as code. Every
+    value reaches the scripts through the step's `env:` instead, as data."""
+    import yaml as yaml_module
+    action = yaml_module.safe_load(
+        (HERE.parent / "action.yml").read_text(encoding="utf-8"))
+    steps = action["runs"]["steps"]
+    for step in steps:
+        script, env = step.get("run", ""), step.get("env", {})
+        check(f"{step['name']!r}: no expression in its script", "${{" in script, False)
+        read = set(re.findall(r"\b((?:INPUT|DRILL)_[A-Z_]+)", script))
+        check(f"{step['name']!r}: reads only variables its step sets", read - set(env), set())
+    passed = {name for step in steps for value in step.get("env", {}).values()
+              for name in re.findall(r"inputs\.([a-z-]+)", value)}
+    check("every input reaches a script", set(action["inputs"]) - passed, set())
 
 
 def test_ci_exercises_the_action_it_ships():
