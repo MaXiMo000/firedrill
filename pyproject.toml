@@ -1,6 +1,6 @@
 [project]
 name = "firedrill"
-version = "0.7.0"
+version = "0.7.1"
 description = "A backup you have not restored is not a backup. firedrill restores it and proves it is usable."
 requires-python = ">=3.10"
 readme = "README.md"
@@ -66,6 +66,23 @@ ignore = ["E501", "S603", "S607"]
 # Fixed demo schema; MySQL catalog names quoted by repr() -- no outside input.
 "firedrill/demo.py" = ["S608"]
 "firedrill/mysql.py" = ["S608"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["firedrill"]
+
+[[tool.mypy.overrides]]
+# The optional s3 extra; imported only when an s3 source is used.
+module = ["boto3", "boto3.*", "botocore.*"]
+ignore_missing_imports = true
+
+[tool.coverage.run]
+source = ["firedrill"]
+branch = true
+
+[tool.coverage.report]
+skip_covered = true
+fail_under = 85
 
 [tool.pytest.ini_options]
 # tests/corpus holds backup fixtures (including symlinks), not tests.

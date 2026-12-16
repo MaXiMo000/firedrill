@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import secrets
+import shlex
 import time
 
 from .finding import Finding
@@ -127,11 +129,11 @@ def parse_stderr(stderr: str, exit_code: int) -> tuple[list[Finding], int]:
             continue
 
         error = _ERROR_LINE.match(line)
-        warning = _WARNING_LINE.match(line)
-        if not (error or warning):
+        match = error or _WARNING_LINE.match(line)
+        if match is None:
             continue
 
-        message = (error or warning).group(1).strip()
+        message = match.group(1).strip()
         hit = classify(message)
         if hit:
             rule, severity, fix = hit
@@ -197,6 +199,13 @@ def parse_stderr(stderr: str, exit_code: int) -> tuple[list[Finding], int]:
 # the restore passes `-f -` so the prefix (and line number) is there anyway.
 _PSQL_LINE = re.compile(r"^(?:psql:[^:]*(?::\d+)?:\s*)?(ERROR|FATAL|WARNING):\s*(.*)$", re.I)
 
+# psql in restricted mode refusing a backslash command, and a wrong
+# \unrestrict key. Every pg_dump since the August 2025 releases opens with its
+# own \restrict and closes with \unrestrict, both refused under the restore's
+# key, so these are expected -- and a refused command left nothing unrestored.
+_REFUSED = ("backslash commands are restricted; only \\unrestrict is allowed",
+            "\\unrestrict: wrong key")
+
 
 def parse_psql_stderr(stderr: str) -> list[Finding]:
     """Findings from psql restoring a plain-SQL dump. Pure, like
@@ -214,6 +223,8 @@ def parse_psql_stderr(stderr: str) -> list[Finding]:
         if not line:
             continue
         m = _PSQL_LINE.match(line)
+        if m and m.group(2).strip() in _REFUSED:
+            continue
         if m:
             level, message = m.group(1).upper(), m.group(2).strip()
         elif line.lower().startswith(("gzip:", "gunzip:")):
@@ -245,6 +256,25 @@ def parse_psql_stderr(stderr: str) -> list[Finding]:
     return findings
 
 
+def timed_out_finding(limit: float) -> Finding:
+    """A restore stopped at its time limit proved nothing either way."""
+    return Finding(
+        stage="restore", rule="RESTORE_TIMED_OUT", severity="critical",
+        message=f"the restore did not finish within {limit:.0f}s, so the backup "
+                "could NOT be verified",
+        fix="Raise restore_timeout (or --restore-timeout) above how long a real "
+            "restore of this backup takes. A stopped restore is not a failed one: "
+            "nothing about the backup was proved.",
+        evidence="",
+    )
+
+
+def _timed_out_result(limit: float, seconds: float) -> RestoreResult:
+    from .docker import TIMED_OUT
+    return RestoreResult(exit_code=TIMED_OUT, seconds=seconds, stderr="",
+                         errors_ignored=0, findings=[timed_out_finding(limit)])
+
+
 class _Combined:
     """The outcome of several pg_restore passes, read as one."""
 
@@ -255,7 +285,8 @@ class _Combined:
 
 
 def run_restore(container, jobs: int = 1, tier: str = "full",
-                tables=(), plain: bool = False, gzipped: bool = False) -> RestoreResult:
+                tables=(), plain: bool = False, gzipped: bool = False,
+                timeout: float | None = None) -> RestoreResult:
     """Restore the mounted archive inside the container, and time it.
 
     `tier` is "full" or "fast". A fast run passes --schema-only, which
@@ -264,7 +295,7 @@ def run_restore(container, jobs: int = 1, tier: str = "full",
     NOT RUN: a pass from a schema-only run must never look
     like a pass from a full one.
     """
-    from .docker import DUMP_PATH
+    from .docker import DUMP_PATH, TimedOut
 
     created = container.exec(["createdb", "-U", "postgres", TARGET_DB], timeout=120)
     if created.returncode != 0:
@@ -281,25 +312,33 @@ def run_restore(container, jobs: int = 1, tier: str = "full",
         )
 
     if plain:
-        return _restore_plain(container, gzipped)
+        return _restore_plain(container, gzipped, timeout)
 
     base = ["pg_restore", "-U", "postgres", "-d", TARGET_DB, "--no-password"]
     if jobs > 1:
         base += ["-j", str(jobs)]
 
     start = time.monotonic()
+
+    def restore_pass(argv):
+        # One limit for the whole restore, however many passes it takes.
+        left = None if timeout is None else max(timeout - (time.monotonic() - start), 1)
+        return container.exec(argv, timeout=left, user="root")
+
     if tier == "sample":
         # Two passes: every object, then rows for the named tables only. A
         # single pass cannot express "all the schema, some of the data".
-        result = container.exec(base + ["--schema-only", DUMP_PATH], user="root")
+        result = restore_pass(base + ["--schema-only", DUMP_PATH])
         stderr = result.stderr or ""
         worst_code = result.returncode
         for table in tables or ():
-            data = container.exec(base + ["--data-only", "-t", table, DUMP_PATH],
-                                  user="root")
-            stderr += data.stderr or ""
-            worst_code = worst_code or data.returncode
-        result = _Combined(worst_code, stderr)
+            if isinstance(result, TimedOut):
+                break
+            result = restore_pass(base + ["--data-only", "-t", table, DUMP_PATH])
+            stderr += result.stderr or ""
+            worst_code = worst_code or result.returncode
+        if not isinstance(result, TimedOut):
+            result = _Combined(worst_code, stderr)
     else:
         argv = list(base)
         if tier == "fast":
@@ -307,8 +346,10 @@ def run_restore(container, jobs: int = 1, tier: str = "full",
         argv.append(DUMP_PATH)
         # As root: it is the step that reads the mounted backup, and the
         # postgres uid inside frequently cannot.
-        result = container.exec(argv, user="root")
+        result = restore_pass(argv)
     seconds = time.monotonic() - start
+    if timeout is not None and isinstance(result, TimedOut):
+        return _timed_out_result(timeout, seconds)
 
     findings, errors_ignored = parse_stderr(result.stderr or "", result.returncode)
     return RestoreResult(
@@ -318,21 +359,43 @@ def run_restore(container, jobs: int = 1, tier: str = "full",
     )
 
 
-def _restore_plain(container, gzipped: bool) -> RestoreResult:
+def _can_restrict(container) -> bool:
+    """Whether the image's psql has \\restrict: 13.22, 14.19, 15.14, 16.10,
+    17.6, 18 and later. Asked of psql itself, not read off a version string."""
+    return container.exec(["psql", "-U", "postgres", "-X", "-q",
+                           "-c", "\\restrict probe", "-c", "\\unrestrict probe"],
+                          timeout=60).returncode == 0
+
+
+def _restore_plain(container, gzipped: bool, timeout: float | None = None) -> RestoreResult:
     """psql, not pg_restore: plain SQL is a script. ON_ERROR_STOP=0 so one
     failed statement doesn't hide every later one -- the same carry-on
     behaviour pg_restore has -- and -o /dev/null because the script's own
     SELECTs (set_config) print rows nobody needs. The exit code is then
-    derived from the findings, since psql's own says nothing."""
-    from .docker import DUMP_PATH
+    derived from the findings, since psql's own says nothing.
 
-    psql = f"psql -U postgres -X -q -v ON_ERROR_STOP=0 -o /dev/null -d {TARGET_DB} -f -"
+    A script can also run psql's own commands, and \\! runs a program. So
+    psql runs as postgres, not root, and where it can, in restricted mode
+    (PostgreSQL's fix for CVE-2025-8714) under a key the dump cannot know:
+    every backslash command is refused. COPY data is not a command, and loads."""
+    from .docker import DUMP_PATH, TimedOut
+
+    argv = ["psql", "-U", "postgres", "-X", "-q", "-v", "ON_ERROR_STOP=0",
+            "-o", "/dev/null", "-d", TARGET_DB]
+    if _can_restrict(container):
+        argv += ["-c", f"\\restrict {secrets.token_hex(16)}"]
+    psql = shlex.join([*argv, "-f", "-"])
     reader = "gunzip -c" if gzipped else "cat"
     start = time.monotonic()
-    # As root, like every pg_restore call: this is the step that reads the
-    # mounted backup, which the container's postgres uid often can't.
-    result = container.exec(["sh", "-c", f"{reader} {DUMP_PATH} | {psql}"], user="root")
+    # The reader runs as root, like every pg_restore call: it is the step that
+    # reads the mounted backup, which the container's postgres uid often
+    # can't. gosu -- what the image's own entrypoint steps down with -- then
+    # hands the stream to psql as postgres.
+    result = container.exec(["sh", "-c", f"{reader} {DUMP_PATH} | gosu postgres {psql}"],
+                            timeout=timeout, user="root")
     seconds = time.monotonic() - start
+    if timeout is not None and isinstance(result, TimedOut):
+        return _timed_out_result(timeout, seconds)
     findings = parse_psql_stderr(result.stderr or "")
     failed = result.returncode != 0 or any(f.severity in ("high", "critical") for f in findings)
     if result.returncode != 0 and not findings:

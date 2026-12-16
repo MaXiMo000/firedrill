@@ -76,6 +76,14 @@ def parse_duration(text: str | int | float) -> float:
         ) from None
 
 
+def parse_timeout(text: str | int | float, name: str) -> float:
+    """A duration that must be positive: a zero limit would stop every run."""
+    seconds = parse_duration(text)
+    if seconds <= 0:
+        raise ConfigError(f"{name} must be a positive duration, got {text!r}")
+    return seconds
+
+
 def parse_percent(text: str) -> float:
     """'10%' -> 0.10. The % is required, because bare 10 is ambiguous."""
     match = _PERCENT.match(str(text))
@@ -158,6 +166,7 @@ class Config:
     version: int = 1
     tier: str = "full"
     rto_budget: float | None = None
+    restore_timeout: float | None = None
     history_path: pathlib.Path | None = None
     structure_reference: pathlib.Path | None = None
     volume_tolerance: float | None = None
@@ -179,8 +188,8 @@ class Config:
 
 DEFAULT = Config()
 
-_TOP = ("version", "source", "target", "tier", "rto_budget", "history",
-        "structure", "volume", "semantics", "sample", "ignore", "jobs")
+_TOP = ("version", "source", "target", "tier", "rto_budget", "restore_timeout",
+        "history", "structure", "volume", "semantics", "sample", "ignore", "jobs")
 
 _SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -248,6 +257,8 @@ def loads(text: str, path: pathlib.Path | None = None) -> Config:
 
     rto = raw.get("rto_budget")
     rto_budget = parse_duration(rto) if rto is not None else None
+    limit = raw.get("restore_timeout")
+    restore_timeout = parse_timeout(limit, "restore_timeout") if limit is not None else None
 
     # -- structure ---------------------------------------------------------
     structure = _require_mapping(raw.get("structure"), "structure")
@@ -343,6 +354,7 @@ def loads(text: str, path: pathlib.Path | None = None) -> Config:
         source=source, image=image,
         tier=tier,
         rto_budget=rto_budget,
+        restore_timeout=restore_timeout,
         history_path=history_path,
         structure_reference=structure_reference,
         volume_tolerance=volume_tolerance,

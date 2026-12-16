@@ -14,8 +14,9 @@ Safety, because a physical restore carries production's own configuration:
   into production's backup repository. Started as-is, the drill would write
   into the very archive it is checking. `-c archive_mode=off` on the server's
   command line outranks every file.
-* A local repository is mounted read-only. A remote one (S3, GCS, Azure) is
-  reached with credentials passed to the container by *name*, never value.
+* A local repository is mounted read-only and restored with no network and
+  no cloud credentials. A remote one (S3, GCS, Azure) is reached with
+  credentials passed to the container by *name*, never value.
 * Nothing is published: no port, same as every other target.
 """
 
@@ -39,9 +40,10 @@ WALG_VERSION = "v3.0.9"
 WALG_URL = f"https://github.com/wal-g/wal-g/releases/download/{WALG_VERSION}/wal-g-pg-22.04-amd64"
 WALG_SHA256 = "d6795c663894d836ba20840bffe8970aed81bbe25d3151bd4951f6f9c362def9"
 
-# Environment the tools read their repository settings and cloud
-# credentials from. Passed through by name only.
-_PASS_THROUGH = ("PGBACKREST_", "WALG_", "WALE_", "AWS_", "GOOGLE_", "AZURE_", "GCS_")
+# Environment the tools read their settings from, passed by name only. Only a
+# remote repository is also handed the cloud SDKs' credentials.
+_TOOL_SETTINGS = ("PGBACKREST_", "WALG_", "WALE_")
+_CLOUD_CREDENTIALS = ("AWS_", "GOOGLE_", "AZURE_", "GCS_")
 
 REPO_MOUNT = "/firedrill/repo"
 
@@ -59,16 +61,28 @@ class TargetBeforeBackup(PhysicalError):
     moment than the one asked for. Decided here, from the repository."""
 
 
+# A recovery target (pitr.check_target's shape) or a WAL-G FinishTime, which is
+# Go's RFC 3339: 1 to 9 fractional digits, trailing zeros trimmed.
+_MOMENT = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?"
+                     r" ?(Z|[+-]\d{2}(?::?\d{2})?)?$")
+
+
 def parse_target(target: str) -> dt.datetime:
-    """A validated target as an aware datetime; no offset means UTC, which
-    is the restore container's zone."""
-    text = target.strip().replace(" ", "T", 1)
-    if re.search(r"[+-]\d\d$", text):
-        text += ":00"
-    elif text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    moment = dt.datetime.fromisoformat(text)
-    return moment if moment.tzinfo else moment.replace(tzinfo=dt.timezone.utc)
+    """A timestamp as an aware datetime; no offset means UTC, which is the
+    restore container's zone. Rewritten into the one form Python 3.10's
+    fromisoformat accepts (6 fractional digits, +HH:MM): it rejects Z,
+    +HHMM and any other number of digits, which later versions take."""
+    match = _MOMENT.match(target.strip())
+    if match is None:
+        raise ValueError(f"not a timestamp: {target!r}")
+    day, clock, fraction, offset = match.groups()
+    if offset in (None, "Z"):
+        offset = "+00:00"
+    elif len(offset) == 3:
+        offset += ":00"
+    elif ":" not in offset:
+        offset = f"{offset[:3]}:{offset[3:]}"
+    return dt.datetime.fromisoformat(f"{day}T{clock}.{(fraction or '')[:6]:0<6}{offset}")
 
 
 # -- reading the repository ------------------------------------------------
@@ -105,7 +119,7 @@ def pgbackrest_backup(repo: pathlib.Path, stanza: str | None, before=None) -> di
     current = _ini_section(text, "backup:current")
     if not major or not current:
         raise PhysicalError(f"{info_path} lists no backups")
-    sets = current.items()
+    sets = list(current.items())
     if before is not None:
         # pgBackRest restores from the newest set that stopped before the
         # target; report that one, and refuse when there is none.
@@ -147,7 +161,10 @@ def walg_backup(repo: pathlib.Path, name: str | None, before=None) -> dict:
 
 
 def _finish(meta: dict) -> dt.datetime:
-    return dt.datetime.fromisoformat(meta["FinishTime"].replace("Z", "+00:00"))
+    try:
+        return parse_target(meta["FinishTime"])
+    except (KeyError, TypeError, AttributeError, ValueError):
+        raise PhysicalError(f"a WAL-G stop sentinel has no readable FinishTime: {meta!r:.200}") from None
 
 
 # -- the container ---------------------------------------------------------
@@ -213,25 +230,15 @@ class PhysicalContainer(docker.Container):
         self.repo = pathlib.Path(repo).resolve() if repo else None
 
     def _run_argv(self) -> list[str]:
-        args = ["docker", "run", "-d", "--name", self.name, "--label", "firedrill=1",
-                "-e", "POSTGRES_PASSWORD"]
+        remote = self.repo is None
+        args = [*self._docker_run(network=remote), "-e", "POSTGRES_PASSWORD"]
+        passed = _TOOL_SETTINGS + _CLOUD_CREDENTIALS if remote else _TOOL_SETTINGS
         for name in sorted(os.environ):
-            if name.startswith(_PASS_THROUGH):
+            if name.startswith(passed):
                 args += ["-e", name]   # by name: the value never enters argv
         if self.repo is not None:
-            args += ["-v", f"{self.repo}:{REPO_MOUNT}:ro"]
+            args += docker.bind_mount(self.repo, REPO_MOUNT)
         return args + ["--entrypoint", "bash", self.image, "-c", self.script]
-
-    def start(self) -> None:
-        # The base class hands docker a minimal environment; the pass-through
-        # variables have to be in it for `-e NAME` to carry them.
-        extra = {k: v for k, v in os.environ.items() if k.startswith(_PASS_THROUGH)}
-        env = {"PATH": docker._path(), "POSTGRES_PASSWORD": self.password,
-               "HOME": docker._home(), **extra}
-        result = docker._run(self._run_argv(), env=env)
-        if result.returncode != 0:
-            raise docker.TargetError(f"could not start {self.image}: {(result.stderr or '').strip()}")
-        self.started = True
 
 
 def script_for(tool: str, *, repo: bool, stanza: str | None, backup: str | None,

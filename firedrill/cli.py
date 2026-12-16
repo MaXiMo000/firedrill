@@ -20,8 +20,9 @@ from .finding import SEVERITIES
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="firedrill",
-        description="Restore a Postgres backup into a disposable container and "
-                    "report whether it actually worked.",
+        description="Restore a database backup -- PostgreSQL (pg_dump, pgBackRest, "
+                    "WAL-G, PITR), MySQL, MariaDB or SQLite -- into a disposable "
+                    "target and report whether it actually worked.",
     )
     parser.add_argument("--version", action="version",
                         version=f"firedrill {__version__}")
@@ -40,10 +41,14 @@ def build_parser() -> argparse.ArgumentParser:
                      help="with --live: keep the fresh dump in DIR, so one "
                           "command takes a backup and proves it restores")
     run.add_argument("--json", metavar="PATH",
-                     help="write the machine-readable report here ('-' for stdout)")
+                     help="write the machine-readable report here ('-' for stdout, "
+                          "which implies --quiet)")
     run.add_argument("--rto", metavar="DURATION",
                      help="recovery-time budget, e.g. 45m. Exceeding it is a "
                           "finding, not a crash.")
+    run.add_argument("--restore-timeout", metavar="DURATION",
+                     help="stop a restore that runs longer than this, e.g. 6h, "
+                          "and report COULD NOT VERIFY (default: no limit)")
     run.add_argument("--fail-on", choices=SEVERITIES, default="high",
                      help="lowest severity that fails the run (default: high)")
     run.add_argument("--postgres", metavar="MAJOR",
@@ -160,6 +165,9 @@ def _load_config(args):
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # A report on stdout has to be all that is on stdout, or nothing can parse it.
+    if getattr(args, "json", None) == "-":
+        args.quiet = True
 
     if args.command == "clean":
         usable, why = docker.docker_available()
@@ -213,6 +221,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise config.ConfigError(
                     f"tier {args.tier!r} is not implemented yet; "
                     f"available: {', '.join(config.IMPLEMENTED_TIERS)}")
+        if args.restore_timeout:
+            cfg = dataclasses.replace(cfg, restore_timeout=config.parse_timeout(
+                args.restore_timeout, "--restore-timeout"))
         if args.jobs is not None:
             # `if args.jobs:` would treat --jobs 0 as "not passed" -- 0 is
             # falsy, and that is exactly the value most worth catching here.

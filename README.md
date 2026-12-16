@@ -98,11 +98,12 @@ firedrill run s3://backups/pg/daily/       # the newest object under a prefix
 firedrill run --live DATABASE_URL --keep backups/   # dump a running database now, prove it restores
 firedrill run dump.dump --image 'pgvector/pgvector:pg{major}'  # extensions the stock image lacks
 firedrill physical pgbackrest --repo DIR --target "..."      # pgBackRest / WAL-G, with PITR -- see below
-firedrill run dump.dump --json report.json # machine-readable
+firedrill run dump.dump --json report.json # machine-readable (`--json -`: stdout, nothing else on it)
 firedrill run dump.dump --rto 45m          # exceeding the budget is a finding
+firedrill run dump.dump --restore-timeout 6h  # stop a hung restore: COULD NOT VERIFY, not FAIL
 firedrill run dump.dump --tier fast        # schema only, for every commit
 firedrill clean                            # remove containers left by a crash
-firedrill doctor                           # check Docker, disk and config before trusting a run
+firedrill doctor                           # check Docker, DOCKER_HOST, disk and config before trusting a run
 ```
 
 Exit code is `0` only when the restore genuinely ran and produced no finding at
@@ -341,6 +342,7 @@ automatically, or named with `--config`.
 version: 1
 
 rto_budget: 45m
+restore_timeout: 6h   # optional; no limit unless set
 
 structure:
   reference: schema/production.txt   # committed, reviewable, diffable
@@ -398,6 +400,7 @@ tick. "Nothing asked for this" and "this passed" are different facts.
 | `EMPTY_RESTORE` | restored cleanly and contains no user tables |
 | `TARGET_UNAVAILABLE` | the restore could not be attempted |
 | `RTO_EXCEEDED` | slower than the stated budget |
+| `RESTORE_TIMED_OUT` | the restore ran past `restore_timeout`, so nothing was proved either way |
 | `FETCH_FAILED` | the artefact could not be obtained, or is not the bytes that were claimed |
 | `SOURCE_AMBIGUOUS` | a path *and* a configured source — which backup did you mean? |
 | `VOLUME_DRIFT` | a table lost more rows than the tolerance allows, against the last known-good run |
@@ -528,6 +531,8 @@ firedrill physical walg --repo DIR --max-age 26h          # and the newest backu
 - **A remote repository** is configured the way the tools are always
   configured -- `PGBACKREST_REPO1_TYPE=s3`, `WALG_S3_PREFIX`, `AWS_*`, and so
   on. Those variables are passed to the container **by name**, never value.
+  A local repository is restored with no network, and gets only the tools'
+  own settings (`PGBACKREST_*`, `WALG_*`, `WALE_*`), never cloud credentials.
 - **It never archives into the repository it checks.** A restored data
   directory carries production's own `archive_command`; started as it is, the
   drill would push WAL into production's archive. The server is started with
@@ -643,6 +648,16 @@ This tool restores databases, so the interlocks are the price of admission:
 - It only ever uses a target it created itself. There is no code path that
   connects to a user-supplied DSN.
 - The backup is bind-mounted **read-only**.
+- **A backup is untrusted input**, and it can run code while it restores: a
+  plain dump's `\!`, `COPY ... FROM PROGRAM`, a `restore_command` in a base
+  backup's config. So every restore container drops all capabilities but the
+  five its image's entrypoint needs and runs with `no-new-privileges`, and a
+  restore from files has no network: no metadata endpoint, nowhere to send
+  anything. psql runs a plain dump as `postgres`, not root, in restricted
+  mode under a key generated for the run, so every backslash command in the
+  dump is refused (psql 13.22, 14.19, 15.14, 16.10, 17.6 and 18 on; older
+  psql still runs inside the sandbox). The MySQL client gets
+  `--system-command=OFF` and MariaDB's `--sandbox` where they have it.
 - No `--dsn` and no `--password` flags. The container password is generated per
   run, passed to Docker by variable *name* so it never enters argv, and never
   written to disk.
@@ -657,7 +672,26 @@ See `SECURITY.md`.
 ```bash
 python tests/make_corpus.py                       # build the broken-backup corpus
 python tests/test_firedrill.py --require-integration
+ruff check . && mypy                              # lint, and type-check the package
+python -m coverage run tests/test_firedrill.py && python -m coverage report
 ```
+
+| file | does |
+|---|---|
+| `firedrill/cli.py` | the command line |
+| `firedrill/drill.py` | runs a drill: one function per stage, and the report it builds |
+| `firedrill/sources.py` | fetches the backup: local path, HTTPS, S3, or a fresh `pg_dump` |
+| `firedrill/archive.py` | reads a dump's version and format from its own header |
+| `firedrill/docker.py` | the disposable, sandboxed target container |
+| `firedrill/restore.py` | runs `pg_restore` or `psql` and classifies what it printed |
+| `firedrill/ladder.py` | the rungs after the restore: structure, volume, semantics, integrity |
+| `firedrill/mysql.py`, `sqlite.py` | the MySQL/MariaDB and SQLite engines |
+| `firedrill/physical.py`, `pitr.py` | pgBackRest/WAL-G restores, and point-in-time recovery |
+| `firedrill/config.py` | `firedrill.yml`, validated |
+| `firedrill/finding.py` | the one finding model, and redaction |
+| `firedrill/report.py`, `history.py`, `notify.py` | human/JSON/JUnit output, the trend file, webhooks |
+| `firedrill/demo.py` | `firedrill demo` |
+| `tests/` | the suite, plus the scripts that build its corpus from real containers |
 
 The corpus is generated from real containers, never hand-edited. Findings are
 asserted in **both directions** — a false positive fails the build exactly as

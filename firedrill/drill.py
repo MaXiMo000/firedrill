@@ -9,6 +9,7 @@ a restore genuinely happened, and the exit code honours it.
 from __future__ import annotations
 
 import dataclasses
+import os
 import pathlib
 import shutil
 import sys
@@ -115,7 +116,7 @@ def run(dump_path: str | pathlib.Path | None = None, *, cfg=None, **kw) -> Repor
     workdir = pathlib.Path(tempfile.mkdtemp(prefix="firedrill-"))
     cleanup_error = None
     try:
-        report = _suppress(_run(dump_path, cfg=cfg, workdir=workdir, **kw), cfg)
+        report = _suppress(_check_rto(_run(dump_path, cfg=cfg, workdir=workdir, **kw)), cfg)
     finally:
         try:
             shutil.rmtree(workdir)
@@ -173,8 +174,7 @@ def run_pitr(base, wal, target: str, *, cfg=None, flavour: str = "",
                     archive={}, fail_on=fail_on, tier=cfg.tier)
     began = time.monotonic()
 
-    def stage(name):
-        return next(s for s in stages if s.name == name)
+    stage = report.stage
 
     # Validated first, before the filesystem is touched or Docker is probed.
     # It is the cheapest check and the one that guards an injection surface;
@@ -292,8 +292,7 @@ def run_physical(tool: str, *, repo=None, stanza=None, backup=None, target=None,
                     findings=[], archive={"tool": tool}, fail_on=fail_on, tier="full")
     began = time.monotonic()
 
-    def stage(name):
-        return next(s for s in stages if s.name == name)
+    stage = report.stage
 
     def stop(rule, message, fix, evidence="", status=FAILED):
         # A restore that ran and broke has *tested* the backup: FAIL. Only a
@@ -473,8 +472,7 @@ def _run_mysql(report: Report, found: dict, dump_path, *, cfg, flavour: str,
                pin_major, ready_timeout: int, began: float) -> Report:
     """A mysqldump / mariadb-dump: version from its header, restored into that
     same engine and version, then smoke, semantics and CHECK TABLE."""
-    def stage(name):
-        return next(s for s in report.stages if s.name == name)
+    stage = report.stage
 
     engine, version = found["engine"], pin_major or found["version"]
     label = "MariaDB" if engine == "mariadb" else "MySQL"
@@ -494,8 +492,7 @@ def _run_mysql(report: Report, found: dict, dump_path, *, cfg, flavour: str,
             fix="Pass --postgres with the server version (e.g. 8.4) -- the flag "
                 "pins whichever engine the dump is from. firedrill will not guess.",
             evidence=""))
-        report.total_seconds = time.monotonic() - began
-        return report
+        return _done(report, began)
     if not found["complete"]:
         # The trailer is written only when the dump finished. The mysql client
         # restores a dump cut at a statement boundary with exit 0.
@@ -515,8 +512,7 @@ def _run_mysql(report: Report, found: dict, dump_path, *, cfg, flavour: str,
             stage="target", rule="TARGET_UNAVAILABLE", severity="critical",
             message=f"the restore could NOT be verified: {why}",
             fix="Start Docker and run again.", evidence=""))
-        report.total_seconds = time.monotonic() - began
-        return report
+        return _done(report, began)
 
     container = mysql.MySQLContainer(engine, version, dump_path, flavour=flavour,
                                      ready_timeout=ready_timeout)
@@ -533,18 +529,20 @@ def _run_mysql(report: Report, found: dict, dump_path, *, cfg, flavour: str,
                 message=f"the restore could NOT be verified: {str(exc).splitlines()[0]}",
                 fix="The target never came up, so nothing about this dump was proved.",
                 evidence=""))
-            report.total_seconds = time.monotonic() - began
-            return report
+            return _done(report, began)
         stage("target").status = OK
         stage("target").seconds = time.monotonic() - started
         stage("target").detail = container.image
         report.archive["restored_into_major"] = version
 
         started = time.monotonic()
-        code, found_errors, _ = mysql.restore(container, found["gzipped"])
-        report.verified = True
+        code, found_errors, _ = mysql.restore(container, found["gzipped"],
+                                              timeout=cfg.restore_timeout)
         report.findings.extend(found_errors)
         stage("restore").seconds = time.monotonic() - started
+        if _timed_out(found_errors, stage("restore")):
+            return _done(report, began)
+        report.verified = True
         stage("restore").status = FAILED if found_errors else OK
         stage("restore").detail = f"exit {code}"
 
@@ -590,16 +588,14 @@ def _run_mysql(report: Report, found: dict, dump_path, *, cfg, flavour: str,
     finally:
         container.teardown()
 
-    report.total_seconds = time.monotonic() - began
-    return report
+    return _done(report, began)
 
 
 def _run_sqlite(report: Report, found: dict, dump_path, *, cfg, workdir, began: float) -> Report:
     """A SQLite database file: header checked against the file's real size,
     copied into the scratch directory and opened, then smoke, semantics and
     SQLite's own integrity and foreign-key checks."""
-    def stage(name):
-        return next(s for s in report.stages if s.name == name)
+    stage = report.stage
 
     report.archive.update({"format": "sqlite", "server_version": found["writer_version"],
                            "size_bytes": found["actual_bytes"], "page_size": found["page_size"],
@@ -638,8 +634,7 @@ def _run_sqlite(report: Report, found: dict, dump_path, *, cfg, workdir, began: 
             report.verified = True
             stage("restore").status = FAILED
             stage("restore").detail = "could not open"
-            report.total_seconds = time.monotonic() - began
-            return report
+            return _done(report, began)
         report.verified = True
         stage("restore").status = OK
         stage("restore").detail = "copied and opened"
@@ -679,8 +674,7 @@ def _run_sqlite(report: Report, found: dict, dump_path, *, cfg, workdir, began: 
         if workdir is None:
             shutil.rmtree(scratch, ignore_errors=True)
 
-    report.total_seconds = time.monotonic() - began
-    return report
+    return _done(report, began)
 
 
 def _sequence_detail(info: dict) -> str:
@@ -719,6 +713,32 @@ def _is_older(target: str, source: str) -> bool:
         return False
 
 
+def _timed_out(findings: list[Finding], restore: Stage) -> bool:
+    """A restore stopped part-way leaves a partial database: the later rungs
+    would measure firedrill's limit, not the backup, so none of them run."""
+    if not any(f.rule == "RESTORE_TIMED_OUT" for f in findings):
+        return False
+    restore.status = NOT_RUN
+    restore.detail = "timed out"
+    return True
+
+
+def _check_rto(report: Report) -> Report:
+    """Applied once, in run(), so the budget holds for every engine's path.
+    Only a restore that happened has a duration worth comparing."""
+    budget = report.rto_budget
+    if report.verified and budget is not None and report.total_seconds > budget:
+        report.findings.append(Finding(
+            stage="restore", rule="RTO_EXCEEDED", severity="medium",
+            message=f"the drill took {report.total_seconds:.1f}s against a stated "
+                    f"budget of {budget:.0f}s",
+            fix="Either the budget is wrong or the restore is getting slower. "
+                "Both are worth knowing before an outage rather than during one.",
+            evidence="",
+        ))
+    return report
+
+
 def _suppress(report: Report, cfg) -> Report:
     """Move ignored findings aside -- recorded with their reason, not deleted.
 
@@ -747,25 +767,66 @@ def _run(dump_path: str | pathlib.Path | None = None, *, flavour: str = "",
          write_reference: str | pathlib.Path | None = None,
          workdir: pathlib.Path | None = None,
          ready_timeout: int = docker.DEFAULT_READY_TIMEOUT) -> Report:
+    """fetch, then SQLite, MySQL, or the PostgreSQL ladder: inspect, target,
+    restore, smoke, structure, volume, semantics, integrity. Each stage is a
+    function that records itself; a stage that stops the drill says why."""
     if rto_budget is None:
         rto_budget = cfg.rto_budget
-    stages = [Stage(name) for name in STAGES]
-    report = Report(dump=str(dump_path or ""), stages=stages, findings=[], archive={},
-                    rto_budget=rto_budget, fail_on=fail_on, tier=cfg.tier)
+    report = Report(dump=str(dump_path or ""), stages=[Stage(name) for name in STAGES],
+                    findings=[], archive={}, rto_budget=rto_budget, fail_on=fail_on,
+                    tier=cfg.tier)
     began = time.monotonic()
-
-    def stage(name: str) -> Stage:
-        return next(s for s in stages if s.name == name)
 
     # The baseline this run is measured against, read before anything is
     # restored so a failed run cannot become its own reference.
     entries = history_module.load(cfg.history_path) if cfg.history_path else []
     baseline = history_module.last_good(entries, cfg.tier)
 
-    # -- fetch -------------------------------------------------------------
-    # A positional path and a configured source both name one artefact; local
-    # is the degenerate case, so there is one code path and the checksum check
-    # applies to a local file too.
+    dump_path = _fetch(report, cfg, dump_path, workdir)
+    if dump_path is None:
+        return _done(report, began)
+
+    # A SQLite database file needs no container at all.
+    found = sqlite.detect(dump_path)
+    if found is not None:
+        return _run_sqlite(report, found, dump_path, cfg=cfg, workdir=workdir, began=began)
+
+    # A MySQL or MariaDB dump takes its own path from here.
+    found = mysql.detect(dump_path)
+    if found is not None:
+        return _run_mysql(report, found, dump_path, cfg=cfg, flavour=flavour,
+                          pin_major=pin_major, ready_timeout=ready_timeout, began=began)
+
+    header = _inspect(report, dump_path, cfg, pin_major)
+    if header is None:
+        return _done(report, began)
+
+    container = docker.Container(pin_major or header.server_major, dump=dump_path,
+                                 flavour=flavour, ready_timeout=ready_timeout)
+    try:
+        if _target(report, container) and _restore(report, container, cfg, header):
+            _smoke(report, container)
+            _structure(report, container, cfg, write_reference)
+            _volume(report, container, cfg, baseline)
+            _semantics(report, container, cfg)
+            _integrity(report, container, cfg)
+    finally:
+        # Teardown in a finally, always.
+        container.teardown()
+    return _done(report, began)
+
+
+def _done(report: Report, began: float) -> Report:
+    report.total_seconds = time.monotonic() - began
+    return report
+
+
+def _fetch(report: Report, cfg, dump_path, workdir) -> pathlib.Path | None:
+    """The artefact, on local disk, or None with the reason recorded.
+
+    A positional path and a configured source both name one artefact; local
+    is the degenerate case, so there is one code path and the checksum check
+    applies to a local file too."""
     source = cfg.source
     if source is None:
         source = _config_module.Source(type="local", path=str(dump_path))
@@ -778,14 +839,14 @@ def _run(dump_path: str | pathlib.Path | None = None, *, flavour: str = "",
                 "restore tool must never do.",
             evidence="",
         ))
-        report.total_seconds = time.monotonic() - began
-        return report
+        return None
 
+    stage = report.stage("fetch")
     try:
         artifact = sources.fetch(source, workdir or pathlib.Path("."))
     except sources.SourceError as exc:
-        stage("fetch").status = NOT_RUN
-        stage("fetch").detail = str(exc).splitlines()[0]
+        stage.status = NOT_RUN
+        stage.detail = str(exc).splitlines()[0]
         report.findings.append(Finding(
             stage="fetch", rule="FETCH_FAILED", severity="critical",
             message=f"the backup could NOT be verified: {exc}",
@@ -793,18 +854,16 @@ def _run(dump_path: str | pathlib.Path | None = None, *, flavour: str = "",
                 "backup. A backup that cannot be fetched is not a backup.",
             evidence="",
         ))
-        report.total_seconds = time.monotonic() - began
-        return report
+        return None
 
-    dump_path = artifact.path
     report.dump = artifact.origin
-    stage("fetch").status = OK
-    stage("fetch").seconds = artifact.fetch_seconds
+    stage.status = OK
+    stage.seconds = artifact.fetch_seconds
     checked = ("fresh pg_dump" if source.type == "live"
                else "sha256 verified" if source.sha256
                else "size verified" if source.size is not None
                else "unverified")
-    stage("fetch").detail = f"{artifact.size:,} bytes from {source.type}  {checked}"
+    stage.detail = f"{artifact.size:,} bytes from {source.type}  {checked}"
 
     # A remote artefact nobody checked is a restore of whatever was at the far
     # end, not of the backup the job wrote. For `local` the operator handed us
@@ -829,80 +888,59 @@ def _run(dump_path: str | pathlib.Path | None = None, *, flavour: str = "",
                 "bytes you meant to restore.",
             evidence=f"{artifact.origin}",
         ))
+    return artifact.path
 
-    # A SQLite database file needs no container at all.
-    found = sqlite.detect(dump_path)
-    if found is not None:
-        return _run_sqlite(report, found, dump_path, cfg=cfg, workdir=workdir, began=began)
 
-    # A MySQL or MariaDB dump takes its own path from here.
-    found = mysql.detect(dump_path)
-    if found is not None:
-        return _run_mysql(report, found, dump_path, cfg=cfg, flavour=flavour,
-                          pin_major=pin_major, ready_timeout=ready_timeout, began=began)
-
-    # -- inspect -----------------------------------------------------------
+def _inspect(report: Report, dump_path: pathlib.Path, cfg,
+             pin_major: str | None) -> archive.ArchiveHeader | None:
+    """The archive's header, read without restoring anything, or None when
+    the file cannot be restored as it is."""
+    stage = report.stage("inspect")
     started = time.monotonic()
+
+    def fail(rule: str, message: str, fix: str, evidence: str = str(dump_path)) -> None:
+        stage.status = FAILED
+        stage.seconds = time.monotonic() - started
+        report.findings.append(Finding(stage="inspect", rule=rule, severity="critical",
+                                       message=message, fix=fix, evidence=evidence))
+
     try:
         header = archive.read_header(dump_path)
     except archive.ArchiveError as exc:
-        stage("inspect").status = FAILED
-        stage("inspect").seconds = time.monotonic() - started
-        stage("inspect").detail = str(exc)
-        report.findings.append(Finding(
-            stage="inspect", rule="ARCHIVE_UNREADABLE", severity="critical",
-            message=f"could not read the archive header: {exc}",
-            fix="The file is not a readable pg_dump custom-format archive. If the "
-                "backup job reported success, it is lying: check for a truncated "
-                "write, a wrong path, or an encrypted/compressed wrapper.",
-            evidence=str(dump_path),
-        ))
-        report.total_seconds = time.monotonic() - began
-        return report
+        stage.detail = str(exc)
+        fail("ARCHIVE_UNREADABLE", f"could not read the archive header: {exc}",
+             "The file is not a readable pg_dump custom-format archive. If the "
+             "backup job reported success, it is lying: check for a truncated "
+             "write, a wrong path, or an encrypted/compressed wrapper.")
+        return None
 
     # custom (-Fc), directory (-Fd) and tar (-Ft) carry a PGDMP header and are
     # restored by pg_restore; plain SQL (-Fp, optionally gzipped) is restored
     # by psql, its version read from pg_dump's own header comment.
     if header.format not in archive.RESTORABLE_FORMATS:
-        stage("inspect").status = FAILED
-        stage("inspect").seconds = time.monotonic() - started
-        report.findings.append(Finding(
-            stage="inspect", rule="FORMAT_UNSUPPORTED", severity="critical",
-            message=f"archive is {header.format_name} format, which firedrill "
-                    f"can't restore (custom, directory, tar and plain SQL it can)",
-            fix="Re-dump with `pg_dump -Fc`. Reported rather than skipped so this "
-                "can never look like a pass.",
-            evidence="",
-        ))
-        report.total_seconds = time.monotonic() - began
-        return report
+        fail("FORMAT_UNSUPPORTED",
+             f"archive is {header.format_name} format, which firedrill "
+             f"can't restore (custom, directory, tar and plain SQL it can)",
+             "Re-dump with `pg_dump -Fc`. Reported rather than skipped so this "
+             "can never look like a pass.", evidence="")
+        return None
 
     plain = header.format == archive.FORMAT_PLAIN
-
-    def _stop(rule: str, message: str, fix: str) -> Report:
-        stage("inspect").status = FAILED
-        stage("inspect").seconds = time.monotonic() - started
-        report.findings.append(Finding(stage="inspect", rule=rule, severity="critical",
-                                       message=message, fix=fix, evidence=str(dump_path)))
-        report.total_seconds = time.monotonic() - began
-        return report
-
     if plain and not header.server_version and not pin_major:
-        return _stop(
-            "VERSION_UNKNOWN",
-            "this plain-SQL dump has no '-- Dumped from database version' line, so "
-            "the PostgreSQL version it came from is unknown",
-            "Pass --postgres MAJOR with the version the backup was taken on. "
-            "firedrill won't guess: the wrong version restores differently.")
+        fail("VERSION_UNKNOWN",
+             "this plain-SQL dump has no '-- Dumped from database version' line, so "
+             "the PostgreSQL version it came from is unknown",
+             "Pass --postgres MAJOR with the version the backup was taken on. "
+             "firedrill won't guess: the wrong version restores differently.")
+        return None
     if plain and cfg.tier != "full":
-        return _stop(
-            "TIER_UNSUPPORTED",
-            f"the {cfg.tier} tier restores part of a dump, and a plain-SQL dump can "
-            "only be restored whole",
-            "Run it with --tier full, or take the backup with `pg_dump -Fc` to get "
-            "the fast and sample tiers.")
+        fail("TIER_UNSUPPORTED",
+             f"the {cfg.tier} tier restores part of a dump, and a plain-SQL dump can "
+             "only be restored whole",
+             "Run it with --tier full, or take the backup with `pg_dump -Fc` to get "
+             "the fast and sample tiers.")
+        return None
 
-    major = pin_major or header.server_major
     report.archive = {
         "archive_version": ("plain" if plain else
                             ".".join(str(n) for n in header.archive_version)),
@@ -912,7 +950,7 @@ def _run(dump_path: str | pathlib.Path | None = None, *, flavour: str = "",
         "server_major": header.server_major if header.server_version else None,
         # What we will ask for. Overwritten below with what the server
         # actually reports, once there is a server to ask.
-        "target_major_requested": major,
+        "target_major_requested": pin_major or header.server_major,
         "restored_into_major": None,
         "size_bytes": dump_path.stat().st_size,
     }
@@ -947,15 +985,19 @@ def _run(dump_path: str | pathlib.Path | None = None, *, flavour: str = "",
             evidence="",
         ))
 
-    stage("inspect").status = OK
-    stage("inspect").seconds = time.monotonic() - started
-    stage("inspect").detail = f"{header.server_version} ({header.format_name})"
+    stage.status = OK
+    stage.seconds = time.monotonic() - started
+    stage.detail = f"{header.server_version} ({header.format_name})"
+    return header
 
-    # -- target ------------------------------------------------------------
+
+def _target(report: Report, container: docker.Container) -> bool:
+    """The container, started and answering, or False with the reason."""
+    stage = report.stage("target")
     usable, why = docker.docker_available()
     if not usable:
-        stage("target").status = NOT_RUN
-        stage("target").detail = why
+        stage.status = NOT_RUN
+        stage.detail = why
         report.findings.append(Finding(
             stage="target", rule="TARGET_UNAVAILABLE", severity="critical",
             message=f"the restore could NOT be verified: {why}",
@@ -963,191 +1005,182 @@ def _run(dump_path: str | pathlib.Path | None = None, *, flavour: str = "",
                 "verification that could not run has proved nothing.",
             evidence="",
         ))
-        report.total_seconds = time.monotonic() - began
-        return report
+        return False
 
-    container = docker.Container(major, dump=dump_path, flavour=flavour,
-                                 ready_timeout=ready_timeout)
     started = time.monotonic()
     try:
+        container.start()
+        container.wait_ready()
+    except docker.TargetError as exc:
+        stage.status = FAILED
+        stage.seconds = time.monotonic() - started
+        stage.detail = str(exc).splitlines()[0]
+        report.findings.append(Finding(
+            stage="target", rule="TARGET_UNAVAILABLE", severity="critical",
+            # Same contract wording as the daemon-missing path above. Which
+            # of the two fired is an implementation detail; "could NOT be
+            # verified" is the promise the report makes either way, and a
+            # test that only held for one path let a real CI failure through.
+            message=f"the restore could NOT be verified: postgres:{container.major} "
+                    f"did not come up: {exc}",
+            fix="Without a target the restore did not happen, so nothing about "
+                "this backup has been proved.",
+            evidence=str(exc),
+        ))
+        return False
+
+    # Ask the server what it is, rather than reporting what we asked for.
+    # These agree because the image tag decides it -- but "the version we
+    # intended" and "the version that restored the dump" are different
+    # claims, and only one of them is a measurement.
+    report.archive["restored_into_major"] = _served_major(container)
+    stage.status = OK
+    stage.seconds = time.monotonic() - started
+    stage.detail = container.image
+    return True
+
+
+def _restore(report: Report, container, cfg, header: archive.ArchiveHeader) -> bool:
+    """The restore itself. False when it ran out of time, which stops the
+    drill: see _timed_out."""
+    stage = report.stage("restore")
+    result = restore_stage.run_restore(container, jobs=cfg.jobs, tier=cfg.tier,
+                                       tables=cfg.sample_tables,
+                                       plain=header.format == archive.FORMAT_PLAIN,
+                                       gzipped=header.gzipped,
+                                       timeout=cfg.restore_timeout)
+    report.findings.extend(result.findings)
+    stage.seconds = result.seconds
+    if _timed_out(result.findings, stage):
+        return False
+    stage.status = OK if result.exit_code == 0 else FAILED
+    stage.detail = (
+        f"exit {result.exit_code}"
+        + (f", {result.errors_ignored} error(s) ignored" if result.errors_ignored else "")
+    )
+    # The restore ran and was observed. That -- not its outcome -- is what
+    # makes the run verified.
+    report.verified = True
+    return True
+
+
+def _smoke(report: Report, container) -> None:
+    stage = report.stage("smoke")
+    started = time.monotonic()
+    found, info = restore_stage.smoke(container)
+    report.findings.extend(found)
+    stage.seconds = time.monotonic() - started
+    stage.status = FAILED if found else OK
+    if info:
+        stage.detail = f"{info.get('tables')} user table(s)"
+
+
+def _structure(report: Report, container, cfg, write_reference) -> None:
+    """--write-reference writes the snapshot instead of comparing against
+    one. Doing both would let a run regenerate the reference it is being
+    judged against, which is a check that can never fail."""
+    stage = report.stage("structure")
+    started = time.monotonic()
+    if write_reference is not None:
         try:
-            container.start()
-            container.wait_ready()
-        except docker.TargetError as exc:
-            stage("target").status = FAILED
-            stage("target").seconds = time.monotonic() - started
-            stage("target").detail = str(exc).splitlines()[0]
+            pathlib.Path(write_reference).write_text(
+                ladder.snapshot(container, restore_stage.TARGET_DB),
+                encoding="utf-8")
+            stage.status = OK
+            stage.detail = f"wrote {write_reference}"
+        except (RuntimeError, OSError) as exc:
+            stage.status = FAILED
+            stage.detail = str(exc)
             report.findings.append(Finding(
-                stage="target", rule="TARGET_UNAVAILABLE", severity="critical",
-                # Same contract wording as the daemon-missing path above. Which
-                # of the two fired is an implementation detail; "could NOT be
-                # verified" is the promise the report makes either way, and a
-                # test that only held for one path let a real CI failure through.
-                message=f"the restore could NOT be verified: postgres:{major} "
-                        f"did not come up: {exc}",
-                fix="Without a target the restore did not happen, so nothing about "
-                    "this backup has been proved.",
+                stage="structure", rule="STRUCTURE_UNREADABLE", severity="high",
+                message="could not write the structure reference",
+                fix="The snapshot was not written, so nothing was recorded.",
                 evidence=str(exc),
             ))
-            report.total_seconds = time.monotonic() - began
-            return report
-
-        # Ask the server what it is, rather than reporting what we asked for.
-        # These agree because the image tag decides it -- but "the version we
-        # intended" and "the version that restored the dump" are different
-        # claims, and only one of them is a measurement.
-        served = container.sql("select current_setting('server_version')")
-        try:
-            report.archive["restored_into_major"] = archive.major_of(
-                served.stdout.strip())
-        except archive.ArchiveError:
-            report.archive["restored_into_major"] = None
-
-        stage("target").status = OK
-        stage("target").seconds = time.monotonic() - started
-        stage("target").detail = container.image
-
-        # -- restore -------------------------------------------------------
-        result = restore_stage.run_restore(container, jobs=cfg.jobs, tier=cfg.tier,
-                                           tables=cfg.sample_tables, plain=plain,
-                                           gzipped=header.gzipped)
-        report.findings.extend(result.findings)
-        stage("restore").seconds = result.seconds
-        stage("restore").status = OK if result.exit_code == 0 else FAILED
-        stage("restore").detail = (
-            f"exit {result.exit_code}"
-            + (f", {result.errors_ignored} error(s) ignored" if result.errors_ignored else "")
-        )
-        # The restore ran and was observed. That -- not its outcome -- is what
-        # makes the run verified.
-        report.verified = True
-
-        # -- smoke ---------------------------------------------------------
-        started = time.monotonic()
-        smoke_findings, info = restore_stage.smoke(container)
-        report.findings.extend(smoke_findings)
-        stage("smoke").seconds = time.monotonic() - started
-        stage("smoke").status = FAILED if smoke_findings else OK
-        if info:
-            stage("smoke").detail = f"{info.get('tables')} user table(s)"
-
-        # -- structure -----------------------------------------------------
-        # --write-reference writes the snapshot instead of comparing against
-        # one. Doing both would let a run regenerate the reference it is being
-        # judged against, which is a check that can never fail.
-        if write_reference is not None:
-            started = time.monotonic()
-            try:
-                pathlib.Path(write_reference).write_text(
-                    ladder.snapshot(container, restore_stage.TARGET_DB),
-                    encoding="utf-8")
-                stage("structure").status = OK
-                stage("structure").detail = f"wrote {write_reference}"
-            except (RuntimeError, OSError) as exc:
-                stage("structure").status = FAILED
-                stage("structure").detail = str(exc)
-                report.findings.append(Finding(
-                    stage="structure", rule="STRUCTURE_UNREADABLE", severity="high",
-                    message="could not write the structure reference",
-                    fix="The snapshot was not written, so nothing was recorded.",
-                    evidence=str(exc),
-                ))
-            stage("structure").seconds = time.monotonic() - started
-        elif cfg.structure_reference is not None:
-            started = time.monotonic()
-            found, info = ladder.structure(container, cfg, restore_stage.TARGET_DB)
-            report.findings.extend(found)
-            stage("structure").seconds = time.monotonic() - started
-            stage("structure").status = FAILED if found else OK
-            stage("structure").detail = f"{info.get('objects', 0)} object(s) compared"
-        else:
-            stage("structure").status = NOT_CONFIGURED
-            stage("structure").detail = "no structure.reference in the config"
-
-        # -- volume --------------------------------------------------------
-        # Only the rungs the config actually asked for run. The ones it did
-        # not ask for say "not configured", which is the honest thing for a
-        # report to say and is not the same as a tick.
-        if cfg.tier == "fast":
-            # A schema-only restore contains no rows, so every
-            # table would count zero and every minimum would "fail" -- or, with
-            # no rules configured, the rung would show a tick for a question it
-            # never asked. Neither is honest, so it did not run.
-            stage("volume").status = NOT_RUN
-            stage("volume").detail = "fast tier restored no rows"
-        elif cfg.volume_tables:
-            started = time.monotonic()
-            found, info = ladder.volume(
-                container, cfg, restore_stage.TARGET_DB,
-                baseline=(baseline or {}).get("row_counts"))
-            report.findings.extend(found)
-            report.row_counts = info.get("counts", {})
-            stage("volume").seconds = time.monotonic() - started
-            stage("volume").status = FAILED if found else OK
-            stage("volume").detail = f"{len(info.get('counts', {}))} table(s) counted"
-        else:
-            stage("volume").status = NOT_CONFIGURED
-            stage("volume").detail = "no volume rules in the config"
-
-        # -- semantics -----------------------------------------------------
-        if cfg.tier in ("fast", "sample"):
-            # sample cannot run these either: a smoke query is arbitrary SQL,
-            # so there is no telling whether it reads a table whose rows were
-            # restored. config.py refuses the combination outright; this is the
-            # belt to that pair of braces.
-            stage("semantics").status = NOT_RUN
-            stage("semantics").detail = f"{cfg.tier} tier: not all rows restored"
-        elif cfg.semantics:
-            started = time.monotonic()
-            found, info = ladder.semantics(container, cfg, restore_stage.TARGET_DB)
-            report.findings.extend(found)
-            stage("semantics").seconds = time.monotonic() - started
-            stage("semantics").status = FAILED if found else OK
-            stage("semantics").detail = f"{len(cfg.semantics)} check(s)"
-        else:
-            stage("semantics").status = NOT_CONFIGURED
-            stage("semantics").detail = "no semantics checks in the config"
-
-        # -- integrity -----------------------------------------------------
-        # This one needs no configuration: the questions it asks are the same
-        # for every database, so it always runs.
-        started = time.monotonic()
-        # Measured: `pg_restore --data-only -t customer` restores the rows and
-        # leaves the sequence at 1, so a sample run would report SEQUENCE_BEHIND
-        # on a perfectly good backup. That finding would be about firedrill's
-        # sampling, not about the backup, which makes it a false positive of the
-        # most damaging kind -- so sequences are not checked in either tier.
-        found, info = ladder.integrity(container, cfg, restore_stage.TARGET_DB,
-                                       sequences=cfg.tier == "full")
+    elif cfg.structure_reference is not None:
+        found, info = ladder.structure(container, cfg, restore_stage.TARGET_DB)
         report.findings.extend(found)
-        stage("integrity").seconds = time.monotonic() - started
-        stage("integrity").status = FAILED if found else OK
-        # Collation is a catalog fact and survives either partial restore. The
-        # reason sequences are skipped differs by tier, and saying "needs rows"
-        # for a sample run would be wrong: the rows are there, the setval is
-        # not, because it is not part of a -t data restore.
-        stage("integrity").detail = (
-            _sequence_detail(info) if cfg.tier == "full"
-            else "collation only -- fast tier restored no rows"
-            if cfg.tier == "fast"
-            else "collation only -- a sampled restore does not carry setval")
-    finally:
-        # Teardown in a finally, always.
-        container.teardown()
+        stage.status = FAILED if found else OK
+        stage.detail = f"{info.get('objects', 0)} object(s) compared"
+    else:
+        stage.status = NOT_CONFIGURED
+        stage.detail = "no structure.reference in the config"
+        return
+    stage.seconds = time.monotonic() - started
 
-    report.total_seconds = time.monotonic() - began
 
-    if rto_budget is not None and report.total_seconds > rto_budget:
-        report.findings.append(Finding(
-            stage="restore", rule="RTO_EXCEEDED", severity="medium",
-            message=f"the drill took {report.total_seconds:.1f}s against a stated "
-                    f"budget of {rto_budget:.0f}s",
-            fix="Either the budget is wrong or the restore is getting slower. "
-                "Both are worth knowing before an outage rather than during one.",
-            evidence="",
-        ))
-    return report
+def _volume(report: Report, container, cfg, baseline: dict | None) -> None:
+    """Only the rungs the config actually asked for run. The ones it did not
+    ask for say "not configured", which is the honest thing for a report to
+    say and is not the same as a tick."""
+    stage = report.stage("volume")
+    if cfg.tier == "fast":
+        # A schema-only restore contains no rows, so every
+        # table would count zero and every minimum would "fail" -- or, with
+        # no rules configured, the rung would show a tick for a question it
+        # never asked. Neither is honest, so it did not run.
+        stage.status = NOT_RUN
+        stage.detail = "fast tier restored no rows"
+    elif cfg.volume_tables:
+        started = time.monotonic()
+        found, info = ladder.volume(
+            container, cfg, restore_stage.TARGET_DB,
+            baseline=(baseline or {}).get("row_counts"))
+        report.findings.extend(found)
+        report.row_counts = info.get("counts", {})
+        stage.seconds = time.monotonic() - started
+        stage.status = FAILED if found else OK
+        stage.detail = f"{len(info.get('counts', {}))} table(s) counted"
+    else:
+        stage.status = NOT_CONFIGURED
+        stage.detail = "no volume rules in the config"
 
+
+def _semantics(report: Report, container, cfg) -> None:
+    stage = report.stage("semantics")
+    if cfg.tier in ("fast", "sample"):
+        # sample cannot run these either: a smoke query is arbitrary SQL,
+        # so there is no telling whether it reads a table whose rows were
+        # restored. config.py refuses the combination outright; this is the
+        # belt to that pair of braces.
+        stage.status = NOT_RUN
+        stage.detail = f"{cfg.tier} tier: not all rows restored"
+    elif cfg.semantics:
+        started = time.monotonic()
+        found, _ = ladder.semantics(container, cfg, restore_stage.TARGET_DB)
+        report.findings.extend(found)
+        stage.seconds = time.monotonic() - started
+        stage.status = FAILED if found else OK
+        stage.detail = f"{len(cfg.semantics)} check(s)"
+    else:
+        stage.status = NOT_CONFIGURED
+        stage.detail = "no semantics checks in the config"
+
+
+def _integrity(report: Report, container, cfg) -> None:
+    """This one needs no configuration: the questions it asks are the same
+    for every database, so it always runs."""
+    stage = report.stage("integrity")
+    started = time.monotonic()
+    # Measured: `pg_restore --data-only -t customer` restores the rows and
+    # leaves the sequence at 1, so a sample run would report SEQUENCE_BEHIND
+    # on a perfectly good backup. That finding would be about firedrill's
+    # sampling, not about the backup, which makes it a false positive of the
+    # most damaging kind -- so sequences are not checked in either tier.
+    found, info = ladder.integrity(container, cfg, restore_stage.TARGET_DB,
+                                   sequences=cfg.tier == "full")
+    report.findings.extend(found)
+    stage.seconds = time.monotonic() - started
+    stage.status = FAILED if found else OK
+    # Collation is a catalog fact and survives either partial restore. The
+    # reason sequences are skipped differs by tier, and saying "needs rows"
+    # for a sample run would be wrong: the rows are there, the setval is
+    # not, because it is not part of a -t data restore.
+    stage.detail = (
+        _sequence_detail(info) if cfg.tier == "full"
+        else "collation only -- fast tier restored no rows"
+        if cfg.tier == "fast"
+        else "collation only -- a sampled restore does not carry setval")
 
 # 1 GiB is a guess, not a measurement -- nobody has field-tested the smallest
 # restore that still fits. It exists so a first run on a nearly-full disk
@@ -1169,6 +1202,7 @@ def doctor_checks() -> list[tuple[str, bool, str]]:
 
     usable, why = docker.docker_available()
     checks.append(("docker", usable, why))
+    checks.append(_docker_host_check(os.environ.get("DOCKER_HOST", "")))
 
     scratch = pathlib.Path(tempfile.gettempdir())
     try:
@@ -1200,11 +1234,28 @@ def doctor_checks() -> list[tuple[str, bool, str]]:
     return checks
 
 
-def doctor_fix(name: str, detail: str, platform: str = sys.platform) -> str:
+def _docker_host_check(host: str) -> tuple[str, bool, str]:
+    """Which daemon firedrill is pointed at. A daemon reached over tcp:// or
+    ssh:// -- docker-in-docker, a remote host -- bind-mounts the backup from
+    its own filesystem, which is the usual reason a CI restore cannot see it."""
+    scheme = host.partition("://")[0] if "://" in host else ""
+    if not host:
+        return "DOCKER_HOST", True, "not set: the local daemon"
+    if scheme not in ("unix", "npipe", "fd", "tcp", "ssh"):
+        return "DOCKER_HOST", False, f"{host!r} is not a docker endpoint"
+    if scheme in ("tcp", "ssh"):
+        return ("DOCKER_HOST", True, f"{host}: that daemon mounts the backup from its own "
+                                     "filesystem, so the path must exist there too")
+    return "DOCKER_HOST", True, host
+
+
+def doctor_fix(name: str, detail: str, platform: str = sys.platform,
+               docker_host: str | None = None) -> str:
     """What to do about a failed doctor check, in one line. A diagnosis a
     first-time user cannot act on is where most of them give up."""
     d = detail.lower()
     temp_var = "TEMP" if platform.startswith("win") else "TMPDIR"
+    docker_host = os.environ.get("DOCKER_HOST", "") if docker_host is None else docker_host
     if name == "docker":
         if "not on path" in d:
             return "install Docker: https://docs.docker.com/get-docker/"
@@ -1214,6 +1265,9 @@ def doctor_fix(name: str, detail: str, platform: str = sys.platform) -> str:
         if "permission denied" in d:
             return ("add yourself to the docker group: sudo usermod -aG docker $USER, "
                     "then log out and back in")
+        if docker_host:
+            return (f"DOCKER_HOST points at {docker_host}: start that daemon or fix the "
+                    "address, or unset DOCKER_HOST to use the local one")
         if platform.startswith("linux"):
             return "start the daemon: sudo systemctl start docker"
         return "start Docker Desktop and wait until the engine is running, then re-run"
@@ -1222,6 +1276,9 @@ def doctor_fix(name: str, detail: str, platform: str = sys.platform) -> str:
                 "at a disk with more room")
     if name == "scratch dir writable":
         return f"point {temp_var} at a directory you can write to"
+    if name == "DOCKER_HOST":
+        return ("unset it for the local daemon, or set unix:///path/to/docker.sock, "
+                "tcp://HOST:PORT or ssh://USER@HOST")
     if name == "firedrill.yml":
         return "fix the setting named above, or run with --no-config"
     return ""

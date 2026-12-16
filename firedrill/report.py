@@ -153,7 +153,7 @@ def _wrap(text: str, width: int = 66) -> str:
     return ("\n" + " " * 13).join(textwrap.wrap(text, width))
 
 
-def _size(n: int) -> str:
+def _size(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if n < 1024 or unit == "TB":
             return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"

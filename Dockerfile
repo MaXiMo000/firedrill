@@ -8,7 +8,10 @@
 # so the dump must be readable at the same absolute path on the host. Mounting
 # it somewhere else inside this container will start a target that cannot see
 # it. This is a property of sharing the daemon, not something firedrill can fix.
-FROM python:3.13-slim
+
+# Pinned by digest, so a rebuild is the image that was reviewed. To move it:
+#   docker buildx imagetools inspect python:3.13-slim   (the index digest)
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends docker.io ca-certificates \

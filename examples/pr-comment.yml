@@ -29,10 +29,13 @@ jobs:
           tier: fast
 
       - uses: actions/github-script@v7
+        env:
+          SUMMARY: ${{ steps.firedrill.outputs.summary }}
+          OK: ${{ steps.firedrill.outputs.ok }}
         with:
           script: |
-            const summary = `${{ steps.firedrill.outputs.summary }}`;
-            const ok = `${{ steps.firedrill.outputs.ok }}` === 'true';
+            const summary = process.env.SUMMARY;
+            const ok = process.env.OK === 'true';
             const body = [
               `### firedrill — ${ok ? '✅' : '❌'} ${summary}`,
               '',

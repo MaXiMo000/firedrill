@@ -15,6 +15,12 @@ during a run. The constraints enforced in code are:
   at production by accident.
 - **The source is mounted read-only.** "Never writes to the backup" is a
   property of the bind mount, not a promise about our own code.
+- **A backup is treated as untrusted input.** A tampered backup can run code
+  while it restores, so restore containers run with capabilities dropped and
+  `no-new-privileges`, and restores from files have no network and receive no
+  cloud credentials. Plain SQL dumps are fed to psql as an unprivileged user
+  with psql's backslash commands refused, and the MySQL and MariaDB clients
+  have their shell command switched off where they support it.
 - **No credentials on the command line.** There is no `--dsn` and no
   `--password` flag. The ephemeral container's password is generated per run,
   passed to Docker by environment-variable *name* so it never enters argv

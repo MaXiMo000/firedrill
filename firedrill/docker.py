@@ -16,10 +16,15 @@ Safety notes, because this is the module that could hurt someone:
   report even by accident.
 * The dump is bind-mounted read-only. "Never writes to the source" is then a
   property of the mount rather than a promise about our own code.
+* Every container is sandboxed: all capabilities dropped but the few the
+  images' own entrypoints need, no-new-privileges, and -- for a restore from
+  files -- no network. A backup is untrusted input that can run code while it
+  restores, and that code should find nothing to reach.
 """
 
 from __future__ import annotations
 
+import os
 import pathlib
 import secrets
 import shutil
@@ -38,6 +43,22 @@ DUMP_PATH = "/firedrill/dump"
 
 DEFAULT_READY_TIMEOUT = 120
 
+# The capabilities the images' root entrypoints use to prepare the data
+# directory and step down to the database user with gosu, which are also what
+# lets root inside read a mounted backup whatever its owner. Nothing else, and
+# no-new-privileges so nothing in the container can gain more.
+UNPRIVILEGED = [
+    "--cap-drop", "ALL",
+    "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER",
+    "--cap-add", "SETGID", "--cap-add", "SETUID",
+    "--security-opt", "no-new-privileges",
+]
+
+# A restore from files needs no network. Code a tampered backup runs during
+# the restore -- psql's \!, COPY ... FROM PROGRAM, a restore_command in the
+# backup's own config -- then has nowhere to send anything.
+SANDBOX = ["--network", "none", *UNPRIVILEGED]
+
 
 class DockerUnavailable(Exception):
     """Docker cannot be used. This is reported, never silently skipped."""
@@ -50,7 +71,12 @@ class TargetError(Exception):
 TIMED_OUT = 124  # same code coreutils `timeout` uses
 
 
-def _run(args: list[str], env: dict | None = None, timeout: int = 300):
+class TimedOut(subprocess.CompletedProcess):
+    """A command stopped at its timeout. Its returncode is TIMED_OUT; the type
+    is what tells it apart from a command that exited 124 by itself."""
+
+
+def _run(args: list[str], env: dict | None = None, timeout: float | None = 300):
     """A docker command that hangs past `timeout` comes back as a failed
     command (exit 124), not an exception. Every caller already handles a
     non-zero exit as "this did not work"; an exception instead escaped the
@@ -67,7 +93,7 @@ def _run(args: list[str], env: dict | None = None, timeout: int = 300):
             timeout=timeout, env=env, check=False
         )
     except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(
+        return TimedOut(
             args, TIMED_OUT, stdout="", stderr=f"`{' '.join(args[:3])}` timed out after {timeout}s"
         )
 
@@ -130,6 +156,15 @@ def image_for(major: str, flavour: str = "") -> str:
     return f"postgres:{major}{flavour}"
 
 
+def bind_mount(source: pathlib.Path, target: str) -> list[str]:
+    """A read-only bind mount. --mount, not -v: -v splits on ':', so a backup
+    named `nightly-12:00.dump` could not be mounted. --mount reads its value
+    as CSV, so a field holding a comma or a quote is quoted."""
+    fields = ("type=bind", f"source={source}", f"target={target}", "readonly")
+    return ["--mount", ",".join(
+        '"' + f.replace('"', '""') + '"' if "," in f or '"' in f else f for f in fields)]
+
+
 class Container:
     """A disposable, version-matched Postgres. Use as a context manager."""
 
@@ -153,33 +188,46 @@ class Container:
     def __exit__(self, *exc) -> None:
         self.teardown()
 
+    def _docker_run(self, network: bool = False) -> list[str]:
+        """How every target starts: named and labelled, so teardown and
+        `firedrill clean` find it, and sandboxed. `network` is only for a
+        restore that has to fetch its backup."""
+        return ["docker", "run", "-d", "--name", self.name, "--label", f"{LABEL}=1",
+                *(UNPRIVILEGED if network else SANDBOX)]
+
     def _run_argv(self) -> list[str]:
         """The `docker run` command. A seam, so a subclass can start the same
         image a different way -- pitr.RecoveryContainer seeds PGDATA from a base
         backup instead of letting the entrypoint run initdb."""
         args = [
-            "docker", "run", "-d",
-            "--name", self.name,
-            "--label", f"{LABEL}=1",
+            *self._docker_run(),
             # Value omitted on purpose: docker reads it from our environment
             # instead of taking it through argv. See the module docstring.
             "-e", "POSTGRES_PASSWORD",
             "-e", "POSTGRES_INITDB_ARGS=--data-checksums",
         ]
         if self.dump is not None:
-            args += ["-v", f"{self.dump}:{DUMP_PATH}:ro"]
+            args += bind_mount(self.dump, DUMP_PATH)
         args.append(self.image)
         return args
 
+    def _secrets(self) -> dict[str, str]:
+        """Variables `docker run` forwards by name (`-e NAME`) into the container."""
+        return {"POSTGRES_PASSWORD": self.password}
+
     def start(self) -> None:
-        args = self._run_argv()
-        env = {"PATH": _path(), "POSTGRES_PASSWORD": self.password, "HOME": _home()}
-        result = _run(args, env=env)
+        # Marked started before `docker run`: a run that times out or fails
+        # after creating the container still leaves one behind, and teardown
+        # removes it by name.
+        self.started = True
+        # The whole environment, so DOCKER_HOST, DOCKER_CONTEXT and the TLS
+        # settings reach `docker run` exactly as they reach every later
+        # `docker exec`. Only the variables named with -e enter the container.
+        result = _run(self._run_argv(), env={**os.environ, **self._secrets()})
         if result.returncode != 0:
             raise TargetError(
                 f"could not start {self.image}: {(result.stderr or '').strip()}"
             )
-        self.started = True
 
     def wait_ready(self) -> None:
         """Block until Postgres answers, or say why it never did."""
@@ -229,7 +277,7 @@ class Container:
 
     # -- use ---------------------------------------------------------------
 
-    def exec(self, argv: list[str], timeout: int = 3600, user: str = "postgres"):
+    def exec(self, argv: list[str], timeout: float | None = 3600, user: str = "postgres"):
         """Run a command inside the container, as postgres unless told otherwise.
 
         `user="root"` exists for one reason: reading the mounted dump. pg_dump
@@ -252,16 +300,6 @@ class Container:
             ["psql", "-U", "postgres", "-d", database, "-tAc", statement],
             timeout=timeout,
         )
-
-
-def _path() -> str:
-    import os
-    return os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
-
-
-def _home() -> str:
-    import os
-    return os.environ.get("HOME", "/tmp")  # noqa: S108 - HOME fallback for the docker CLI, nothing written
 
 
 def orphans() -> list[str]:

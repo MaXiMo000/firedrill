@@ -1,4 +1,4 @@
-"""firedrill -- prove a Postgres backup actually restores."""
+"""firedrill -- prove a database backup actually restores."""
 
 from importlib.metadata import PackageNotFoundError, version as _installed
 

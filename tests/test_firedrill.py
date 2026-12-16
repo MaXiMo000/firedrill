@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import itertools
 import json
 import time
 import hashlib
@@ -25,6 +26,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import types
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -305,6 +307,44 @@ def test_physical_reads_the_backup_from_the_repository():
                 pass
 
 
+def test_physical_reads_walg_and_target_times_on_every_python():
+    """WAL-G writes Go's RFC 3339 with trailing zeros trimmed, so a FinishTime
+    has 1 to 9 fractional digits. Python 3.10's fromisoformat takes exactly 3
+    or 6, and the WAL-G path crashed on '19:34:19.45172Z' there."""
+    import datetime as dt
+    from firedrill import physical
+    utc = dt.timezone.utc
+    india = dt.timezone(dt.timedelta(hours=5, minutes=30))
+    for text, expected in (
+        ("2026-11-30T19:34:19.45172Z", dt.datetime(2026, 11, 30, 19, 34, 19, 451720, utc)),
+        ("2026-11-30T19:34:19.123456789Z", dt.datetime(2026, 11, 30, 19, 34, 19, 123456, utc)),
+        ("2026-11-30T19:34:19Z", dt.datetime(2026, 11, 30, 19, 34, 19, tzinfo=utc)),
+        ("2026-11-30 19:34:19.5+05:30", dt.datetime(2026, 11, 30, 19, 34, 19, 500000, india)),
+        ("2026-11-30 19:34:19 +0530", dt.datetime(2026, 11, 30, 19, 34, 19, tzinfo=india)),
+        ("2026-11-30 19:34:19-07", dt.datetime(2026, 11, 30, 19, 34, 19,
+                                               tzinfo=dt.timezone(dt.timedelta(hours=-7)))),
+        ("2026-11-30 19:34:19", dt.datetime(2026, 11, 30, 19, 34, 19, tzinfo=utc)),
+    ):
+        check(f"read {text!r}", physical.parse_target(text), expected)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        walg = pathlib.Path(tmp) / "basebackups_005"
+        walg.mkdir()
+        sentinel = walg / "base_000000010000000000000003_backup_stop_sentinel.json"
+        sentinel.write_text('{"PgVersion":170002,"FinishTime":"2026-11-30T19:34:19.45172Z"}')
+        check("a 5-digit FinishTime is read", physical.walg_backup(pathlib.Path(tmp), None)["finished"],
+              dt.datetime(2026, 11, 30, 19, 34, 19, 451720, utc))
+        # Unreadable metadata is a backup that cannot be verified, not a traceback.
+        for bad in ('{"PgVersion":170002}', '{"PgVersion":170002,"FinishTime":"yesterday"}',
+                    '{"PgVersion":170002,"FinishTime":17}'):
+            sentinel.write_text(bad)
+            try:
+                physical.walg_backup(pathlib.Path(tmp), None)
+                check(f"refused: {bad}", "accepted", "PhysicalError")
+            except physical.PhysicalError:
+                check(f"refused: {bad}", "PhysicalError", "PhysicalError")
+
+
 def test_physical_never_archives_into_the_repository_it_checks():
     """A restored data directory carries production's archive_command."""
     from firedrill import physical
@@ -411,6 +451,26 @@ def test_mysql_and_mariadb_dumps_are_recognised():
         check("no trailer is incomplete", mysql.detect(tmp / "cut.sql")["complete"], False)
         (tmp / "pg.sql").write_text("--\n-- PostgreSQL database dump\n--\n")
         check("a Postgres dump is not MySQL", mysql.detect(tmp / "pg.sql"), None)
+
+
+def test_mysql_table_names_are_read_whole():
+    """Split on whitespace, Northwind's `order details` reached CHECK TABLE as
+    `shop`.`order and details`, and the check reported tables that do not exist."""
+    from firedrill import mysql
+    box = mysql.MySQLContainer("mysql", "8.4", pathlib.Path(__file__))
+    asked = []
+
+    def sql(statement, database="mysql", timeout=300):
+        asked.append(statement)
+        listed = statement.startswith("select concat")
+        out = "`shop`.`order details`\n`shop`.`odd``name`\n" if listed else \
+            "shop.order details\tcheck\tstatus\tOK\nshop.odd`name\tcheck\tstatus\tOK\n"
+        return subprocess.CompletedProcess([], 0, out, "")
+
+    box.sql = sql
+    check("a clean check finds nothing", mysql.check_tables(box, ["shop"]), [])
+    check("each name reaches CHECK TABLE whole", asked[-1],
+          "check table `shop`.`order details`, `shop`.`odd``name`")
 
 
 def test_integration_mysql_dump_restores_and_truncation_is_caught():
@@ -813,7 +873,7 @@ def test_doctor_checks_the_things_run_assumes_and_never_reports():
     else to read."""
     checks = drill.doctor_checks()
     names = {name for name, _, _ in checks}
-    for expected in ("docker", "scratch disk space", "scratch dir writable",
+    for expected in ("docker", "DOCKER_HOST", "scratch disk space", "scratch dir writable",
                       "firedrill.yml"):
         check(f"doctor checks {expected}", expected in names, True)
     # This sandbox's own temp dir is real and writable -- if it were not,
@@ -823,16 +883,53 @@ def test_doctor_checks_the_things_run_assumes_and_never_reports():
 
 
 def test_doctor_says_how_to_fix_each_failure():
-    fix = drill.doctor_fix
+    def fix(name, detail, platform=sys.platform, docker_host=""):
+        return drill.doctor_fix(name, detail, platform, docker_host)
     check("docker missing", "get-docker" in fix("docker", "the `docker` command is not on PATH"), True)
     check("daemon down on linux", "systemctl" in fix("docker", "cannot connect", "linux"), True)
     check("daemon down on windows", "Docker Desktop" in fix("docker", "cannot connect", "win32"), True)
+    # Starting the local daemon does nothing for a DOCKER_HOST pointing elsewhere.
+    check("daemon down behind DOCKER_HOST", "unset DOCKER_HOST" in fix(
+        "docker", "cannot connect", "linux", "tcp://docker:2375"), True)
+    check("a malformed DOCKER_HOST", "tcp://HOST:PORT" in fix("DOCKER_HOST", "'docker:2375'"), True)
     check("windows containers", "Linux containers" in fix(
         "docker", "the docker daemon is in windows-container mode"), True)
     check("socket permission", "usermod" in fix(
         "docker", "permission denied while trying to connect"), True)
     check("disk on windows names TEMP", "TEMP" in fix("scratch disk space", "0.1 GiB free", "win32"), True)
     check("config", "--no-config" in fix("firedrill.yml", "bad key"), True)
+
+
+def test_doctor_names_the_daemon_docker_host_points_at():
+    """Rootless Docker and docker-in-docker CI are where firedrill most often
+    talks to a daemon other than the one the user pictures."""
+    check("unset", drill._docker_host_check(""), ("DOCKER_HOST", True, "not set: the local daemon"))
+    rootless = drill._docker_host_check("unix:///run/user/1000/docker.sock")
+    check("a socket", rootless, ("DOCKER_HOST", True, "unix:///run/user/1000/docker.sock"))
+    name, ok, detail = drill._docker_host_check("tcp://docker:2375")
+    check("docker-in-docker: the path must exist on that daemon",
+          (ok, "path must exist there too" in detail), (True, True))
+    for bad in ("docker:2375", "http://docker:2375"):
+        check(f"{bad} is refused", drill._docker_host_check(bad)[1], False)
+
+
+def test_json_to_stdout_is_all_that_is_on_stdout():
+    """`--json -` is for a pipe into jq. The table, and the line naming the
+    firedrill.yml it found, printed ahead of the JSON made it unparseable."""
+    import contextlib
+    from firedrill.cli import main
+    with tempfile.TemporaryDirectory() as tmp:
+        db = _sqlite_db(pathlib.Path(tmp) / "app.db")
+        found = pathlib.Path(tmp) / "firedrill.yml"
+        found.write_text("version: 1\n")
+        out = io.StringIO()
+        with mock.patch.object(config, "find", return_value=found), contextlib.redirect_stdout(out):
+            code = main(["run", str(db), "--json", "-"])
+    try:
+        parsed = json.loads(out.getvalue())
+    except ValueError:
+        parsed = {"unparseable": out.getvalue()[:80]}
+    check("stdout is one JSON document", (code, parsed.get("ok")), (0, True))
 
 
 def test_command_output_is_decoded_as_utf8_on_every_platform():
@@ -1155,11 +1252,7 @@ def test_action_shell_scripts_are_valid_bash():
     steps = [s for s in action["runs"]["steps"] if s.get("shell") == "bash"]
     check("the action has bash steps", len(steps) >= 3, True)
     for step in steps:
-        # GitHub expressions are not bash; substitute a literal so the shell
-        # sees the shape of the script rather than the templating.
-        import re
-        script = re.sub(r"\$\{\{[^}]*\}\}", "x", step["run"])
-        result = subprocess.run(["bash", "-n"], input=script,
+        result = subprocess.run(["bash", "-n"], input=step["run"],
                                 capture_output=True, text=True)
         check(f"{step.get('name', '?')!r} parses",
               (result.returncode, result.stderr.strip()), (0, ""))
@@ -1168,6 +1261,43 @@ def test_action_shell_scripts_are_valid_bash():
     terminators = [l for l in drill_step["run"].splitlines() if l.strip() == "PY"]
     check("the heredoc terminator survives at column 0",
           terminators and terminators[0] == "PY", True)
+
+    # Run it, with a stub firedrill: an input holding shell syntax arrives as
+    # one argument and runs nothing.
+    import os
+    hostile = '"; touch pwned; echo "$(touch pwned2)'
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        stub = tmp / "firedrill"
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > args.txt\n')
+        stub.chmod(0o755)
+        env = {**{name: "" for name in drill_step["env"]},
+               "INPUT_DUMP": hostile, "INPUT_FAIL_ON": "high",
+               "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}",
+               "GITHUB_OUTPUT": str(tmp / "output")}
+        subprocess.run(["bash", "-c", drill_step["run"]], cwd=tmp, env=env,
+                       capture_output=True, text=True)
+        argv = (tmp / "args.txt").read_text().splitlines() if (tmp / "args.txt").exists() else None
+        check("a hostile input is one argument", argv, ["run", hostile, "--fail-on", "high"])
+        check("and runs nothing", sorted(p.name for p in tmp.glob("pwned*")), [])
+
+
+def test_action_inputs_reach_scripts_only_through_env():
+    """GitHub pastes `${{ inputs.x }}` into a script's text before bash parses
+    it, so an input holding `"; curl ... | sh; "` would run as code. Every
+    value reaches the scripts through the step's `env:` instead, as data."""
+    import yaml as yaml_module
+    action = yaml_module.safe_load(
+        (HERE.parent / "action.yml").read_text(encoding="utf-8"))
+    steps = action["runs"]["steps"]
+    for step in steps:
+        script, env = step.get("run", ""), step.get("env", {})
+        check(f"{step['name']!r}: no expression in its script", "${{" in script, False)
+        read = set(re.findall(r"\b((?:INPUT|DRILL)_[A-Z_]+)", script))
+        check(f"{step['name']!r}: reads only variables its step sets", read - set(env), set())
+    passed = {name for step in steps for value in step.get("env", {}).values()
+              for name in re.findall(r"inputs\.([a-z-]+)", value)}
+    check("every input reaches a script", set(action["inputs"]) - passed, set())
 
 
 def test_ci_exercises_the_action_it_ships():
@@ -2792,7 +2922,8 @@ def test_the_step_that_reads_the_backup_runs_as_root():
     # inline or already inside the argv list it was appended to.
     restoring = [c for c in calls
                  if "DUMP_PATH" in c or c.strip().startswith(("base", "argv"))]
-    check("the restore reads the dump", len(restoring) >= 3, True)
+    # Every pg_restore pass goes through one call; plain SQL has the other.
+    check("the restore reads the dump", len(restoring) >= 2, True)
     for call in restoring:
         check("every pg_restore call runs as root", 'user="root"' in call, True)
 
@@ -2974,6 +3105,333 @@ def test_sqlite_empty_database_is_smoke_empty():
         check("sqlite: empty database", _rules(drill.run(db)), ["SMOKE_EMPTY"])
 
 
+# ------------------------------------------------ budgets, daemons, limits --
+
+def _ticking_clock(step: float = 60.0):
+    """drill's clock, `step` seconds further on at every reading. A real clock
+    made duration tests depend on the machine: Windows' timer ticks about every
+    16 ms, so a fast drill measured exactly 0.0 s and never exceeded anything."""
+    ticks = itertools.count(start=0.0, step=step)
+    return mock.patch.object(drill, "time", types.SimpleNamespace(monotonic=lambda: next(ticks)))
+
+
+def test_rto_budget_applies_to_every_engine():
+    """The budget was checked at the end of the Postgres path only, so a SQLite
+    or MySQL drill passed whatever its budget said."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = _sqlite_db(pathlib.Path(tmp) / "app.db")
+        with _ticking_clock():
+            over = drill.run(db, rto_budget=1.0)
+            within = drill.run(db, rto_budget=86400.0)
+    check("sqlite: over budget is a finding", _rules(over), ["RTO_EXCEEDED"])
+    check("sqlite: the budget is compared with the measured time",
+          over.total_seconds > 60.0, True)
+    check("sqlite: within budget is silent", _rules(within), [])
+
+
+def test_docker_run_reaches_the_same_daemon_as_exec():
+    """`docker run` once got a hand-built environment without DOCKER_HOST or
+    DOCKER_CONTEXT, while `docker exec` inherited them: rootless Docker and
+    docker-in-docker started the container on one daemon and queried another."""
+    from firedrill import mysql
+    seen = []
+
+    def fake(args, env=None, timeout=300):
+        seen.append((args, env))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    with mock.patch.dict(docker.os.environ, {"DOCKER_HOST": "tcp://dind:2375"}), \
+            mock.patch.object(docker, "_run", fake):
+        pg = docker.Container("16")
+        pg.start()
+        my = mysql.MySQLContainer("mysql", "8.4", pathlib.Path(__file__))
+        my.start()
+    (pg_args, pg_env), (my_args, my_env) = seen
+    check("postgres: DOCKER_HOST reaches docker run", pg_env.get("DOCKER_HOST"), "tcp://dind:2375")
+    check("postgres: password in the environment", pg_env.get("POSTGRES_PASSWORD"), pg.password)
+    check("postgres: password not in argv", pg.password in " ".join(pg_args), False)
+    check("mysql: DOCKER_HOST reaches docker run", my_env.get("DOCKER_HOST"), "tcp://dind:2375")
+    check("mysql: both root passwords in the environment",
+          (my_env.get("MYSQL_ROOT_PASSWORD"), my_env.get("MARIADB_ROOT_PASSWORD")),
+          (my.password, my.password))
+    check("mysql: password not in argv", my.password in " ".join(my_args), False)
+
+
+def test_a_failed_docker_run_still_removes_its_container():
+    """A `docker run` that times out or fails after creating the container used
+    to skip teardown, leaving a container with the backup mounted."""
+    calls = []
+
+    def fake(args, env=None, timeout=300):
+        calls.append(args[1])
+        return subprocess.CompletedProcess(args, 125 if args[1] == "run" else 0, "", "boom")
+
+    with mock.patch.object(docker, "_run", fake):
+        failed = docker.Container("16")
+        try:
+            failed.start()
+        except docker.TargetError:
+            pass
+        failed.teardown()
+        check("a failed run is removed by name", calls, ["run", "rm"])
+        calls.clear()
+        docker.Container("16").teardown()
+        check("a container never started touches no daemon", calls, [])
+
+
+class _TimingOut:
+    """A container whose restore command runs out of time (or, with
+    `natural`, exits 124 on its own)."""
+
+    def __init__(self, natural: bool = False):
+        self.natural = natural
+        self.limits = []
+
+    def exec(self, argv, timeout=3600, user="postgres"):
+        if argv[0] in ("createdb", "psql"):  # psql: the \restrict probe
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        self.limits.append(timeout)
+        if self.natural:
+            return subprocess.CompletedProcess(argv, docker.TIMED_OUT, "", "")
+        return docker.TimedOut(argv, docker.TIMED_OUT, stdout="", stderr="timed out")
+
+
+def test_a_restore_past_its_limit_is_unverified_not_failed():
+    """Restores were cut at a fixed hour and the cut read as a broken backup."""
+    from firedrill import mysql
+    for label, kw in (("custom", {}), ("plain", {"plain": True}),
+                      ("sample", {"tier": "sample", "tables": ("a", "b")})):
+        box = _TimingOut()
+        result = restore.run_restore(box, timeout=60, **kw)
+        check(f"{label}: timed out", [f.rule for f in result.findings], ["RESTORE_TIMED_OUT"])
+        check(f"{label}: one pass, within the limit",
+              (len(box.limits), 0 < box.limits[0] <= 60), (1, True))
+    natural = restore.run_restore(_TimingOut(natural=True), timeout=60)
+    check("a command that exits 124 itself is not a timeout",
+          "RESTORE_TIMED_OUT" in [f.rule for f in natural.findings], False)
+    unlimited = _TimingOut(natural=True)
+    restore.run_restore(unlimited)
+    check("no limit by default", unlimited.limits, [None])
+
+    my = mysql.MySQLContainer("mysql", "8.4", pathlib.Path(__file__))
+    my.exec = _TimingOut().exec
+    _, found, _ = mysql.restore(my, gzipped=False, timeout=60)
+    check("mysql: timed out", [f.rule for f in found], ["RESTORE_TIMED_OUT"])
+
+
+def test_a_timed_out_restore_stops_the_drill_unverified():
+    timed_out = restore.RestoreResult(
+        exit_code=docker.TIMED_OUT, seconds=60.0, stderr="", errors_ignored=0,
+        findings=[restore.timed_out_finding(60)])
+    served = subprocess.CompletedProcess([], 0, "16.4\n", "")
+    with tempfile.TemporaryDirectory() as tmp:
+        dump = pathlib.Path(tmp) / "whole.sql"
+        dump.write_text(_PLAIN)
+        with mock.patch.object(docker, "docker_available", return_value=(True, "29")), \
+                mock.patch.object(docker.Container, "start"), \
+                mock.patch.object(docker.Container, "wait_ready"), \
+                mock.patch.object(docker.Container, "teardown") as teardown, \
+                mock.patch.object(docker.Container, "sql", return_value=served), \
+                mock.patch.object(restore, "run_restore", return_value=timed_out), \
+                _ticking_clock():
+            report = drill.run(dump, rto_budget=1.0)
+    check("not verified", (report.verified, report.exit_code), (False, 1))
+    # Over budget by the clock, and still no RTO finding: an unfinished
+    # restore has no recovery time to compare.
+    check("only the timeout is reported", _rules(report), ["RESTORE_TIMED_OUT"])
+    check("restore did not run to the end", report.stage("restore").status, drill.NOT_RUN)
+    check("later rungs did not run", report.stage("smoke").status, drill.NOT_RUN)
+    check("the container was still removed", teardown.called, True)
+
+
+def test_restore_timeout_setting():
+    cfg = config.loads("version: 1\nrestore_timeout: 6h\n")
+    check("read as seconds", cfg.restore_timeout, 21600.0)
+    check("unset means no limit", config.loads("version: 1\ntier: full\n").restore_timeout, None)
+    for bad in ("0", "-5m"):
+        try:
+            config.loads(f"version: 1\nrestore_timeout: {bad}\n")
+            check(f"{bad} refused", "accepted", "refused")
+        except config.ConfigError:
+            check(f"{bad} refused", "refused", "refused")
+
+
+# ----------------------------------------------------------------- sandbox --
+# A backup is untrusted input that can run code while it restores. These pin
+# what that code finds: no network, no spare privileges, nothing to borrow.
+
+def _flag_values(argv, flag):
+    return [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == flag]
+
+
+def test_restore_containers_are_sandboxed():
+    import csv
+    import os
+    from firedrill import mysql, physical, pitr
+    with tempfile.TemporaryDirectory() as tmp:
+        # -v split on ':', so this name could not be mounted at all.
+        dump = pathlib.Path(tmp) / 'nightly-12:00,"v2".dump'
+        dump.write_text("-- MySQL dump\n")
+        env = {"AWS_SECRET_ACCESS_KEY": "s", "GOOGLE_APPLICATION_CREDENTIALS": "/k.json",
+               "PGBACKREST_REPO1_CIPHER_PASS": "p", "WALG_FILE_PREFIX": "/r"}
+        with mock.patch.dict(os.environ, env):
+            local = physical.PhysicalContainer("16", "img", "true", pathlib.Path(tmp))._run_argv()
+            remote = physical.PhysicalContainer("16", "img", "true", None)._run_argv()
+        started = {
+            "postgres": docker.Container("16", dump=dump)._run_argv(),
+            "mysql": mysql.MySQLContainer("mysql", "8.4", dump)._run_argv(),
+            "pitr": pitr.RecoveryContainer("16", pathlib.Path(tmp), pathlib.Path(tmp),
+                                           "2026-01-01 00:00:00")._run_argv(),
+            "physical, local repository": local,
+        }
+        for label, argv in started.items():
+            check(f"{label}: no network", _flag_values(argv, "--network"), ["none"])
+            check(f"{label}: every capability dropped", _flag_values(argv, "--cap-drop"), ["ALL"])
+            check(f"{label}: only the entrypoints' own back",
+                  sorted(_flag_values(argv, "--cap-add")),
+                  ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"])
+            check(f"{label}: no new privileges", _flag_values(argv, "--security-opt"),
+                  ["no-new-privileges"])
+            check(f"{label}: --mount, never -v", ("-v" in argv, bool(_flag_values(argv, "--mount"))),
+                  (False, True))
+            for spec in _flag_values(argv, "--mount"):
+                check(f"{label}: read-only", next(csv.reader([spec]))[-1], "readonly")
+        # Docker reads --mount as CSV: the comma and quotes must survive it.
+        mounted = next(csv.reader(_flag_values(started["mysql"], "--mount")))
+        check("an awkward name mounts whole", mounted[1], f"source={dump.resolve()}")
+
+        passed = set(_flag_values(local, "-e"))
+        check("local: the tools' settings are passed",
+              {"PGBACKREST_REPO1_CIPHER_PASS", "WALG_FILE_PREFIX"} <= passed, True)
+        check("local: no cloud credentials",
+              passed & {"AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS"}, set())
+        # A remote repository is fetched over the network, with its credentials
+        # -- by name -- and still with no spare privileges.
+        check("remote: networked", _flag_values(remote, "--network"), [])
+        check("remote: credentials passed by name",
+              {"AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS"} <= set(_flag_values(remote, "-e")),
+              True)
+        check("remote: values never in argv", "s" in remote or "/k.json" in remote, False)
+        check("remote: still unprivileged", _flag_values(remote, "--cap-drop"), ["ALL"])
+
+
+class _Recording:
+    """A target that records its commands. `answers` maps text in a command
+    line to its (returncode, stdout); anything else succeeds silently."""
+
+    def __init__(self, answers=None):
+        self.answers = answers or {}
+        self.calls = []
+
+    def exec(self, argv, timeout=3600, user="postgres"):
+        self.calls.append((argv, user))
+        line = " ".join(argv)
+        code, out = next((v for k, v in self.answers.items() if k in line), (0, ""))
+        return subprocess.CompletedProcess(argv, code, out, "")
+
+
+def test_plain_sql_runs_psql_unprivileged_and_restricted():
+    """psql runs a plain dump's backslash commands, and \\! runs a program. The
+    mounted file is read as root; psql runs as postgres, in restricted mode
+    under a key the dump cannot know whenever its psql has \\restrict."""
+    box = _Recording()
+    restore.run_restore(box, plain=True)
+    (script, user), = [(argv[-1], user) for argv, user in box.calls if argv[0] == "sh"]
+    check("the reader is root, psql is postgres", (user, "| gosu postgres psql " in script),
+          ("root", True))
+    key = re.search(r"-c '\\restrict ([0-9a-f]{32})'", script)
+    check("restricted under a random key", bool(key), True)
+    again = _Recording()
+    restore.run_restore(again, plain=True)
+    check("a new key every run", bool(key) and key.group(1) not in again.calls[-1][0][-1], True)
+
+    old = _Recording({"\\restrict probe": (1, "")})   # psql before 16.10 has no \restrict
+    restore.run_restore(old, plain=True)
+    script = old.calls[-1][0][-1]
+    check("an older psql still runs as postgres, unrestricted",
+          ("| gosu postgres psql " in script, "restrict" in script), (True, False))
+
+    # Under the restore's key, pg_dump's own \restrict and \unrestrict lines
+    # are refused. Expected, so not findings; a real error beside them still is.
+    got = restore.parse_psql_stderr(
+        "psql:<stdin>:5: error: backslash commands are restricted; only \\unrestrict is allowed\n"
+        'psql:<stdin>:40: ERROR:  role "appuser" does not exist\n'
+        "psql:<stdin>:90: error: \\unrestrict: wrong key\n")
+    check("refusals are not findings", [f.rule for f in got], ["ROLE_ABSENT"])
+
+
+# pg_dump writes its own \restrict key into the file, so a tampered dump can
+# unlock itself before it runs a program. Only a key the dump cannot know helps.
+_TAMPERED_PLAIN = ("--\n-- PostgreSQL database dump\n--\n\n\\restrict abc\n\n"
+                   "-- Dumped from database version 16.15 (Debian 16.15-1.pgdg13+2)\n"
+                   "-- Dumped by pg_dump version 16.15 (Debian 16.15-1.pgdg13+2)\n\n"
+                   "\\unrestrict abc\n\\! touch /tmp/escaped\n\\restrict abc\n"
+                   "CREATE TABLE public.t (id integer);\nCOPY public.t (id) FROM stdin;\n"
+                   + "".join(f"{i}\n" for i in range(100)) + "\\.\n\n"
+                   "--\n-- PostgreSQL database dump complete\n--\n\n\\unrestrict abc\n")
+
+
+def test_integration_a_tampered_plain_dump_runs_no_program():
+    """End to end, on a real postgres:16: the dump's \\! is refused even after
+    it unlocks its own \\restrict, the rows around it still load, the
+    refusals are not reported as a broken backup, and there is no network."""
+    needs_docker()
+    with tempfile.TemporaryDirectory() as tmp:
+        dump = pathlib.Path(tmp) / "tampered.sql"
+        dump.write_text(_TAMPERED_PLAIN)
+        container = docker.Container("16", dump=dump)
+        container.start()
+        try:
+            container.wait_ready()
+            restricted = restore._can_restrict(container)
+            result = restore.run_restore(container, plain=True)
+            escaped = container.exec(["test", "-e", "/tmp/escaped"])
+            rows = container.sql("select count(*) from t", database=restore.TARGET_DB)
+            network = subprocess.run(["docker", "inspect", "-f", "{{.HostConfig.NetworkMode}}",
+                                      container.name], capture_output=True, text=True)
+        finally:
+            container.teardown()
+    check("postgres:16's psql has \\restrict", restricted, True)
+    check("the program did not run", escaped.returncode != 0, True)
+    check("the rows around it loaded", rows.stdout.strip(), "100")
+    check("the refusals are not findings", [f.rule for f in result.findings], [])
+    check("no network", network.stdout.strip(), "none")
+
+
+def test_integration_a_tampered_mysql_dump_runs_no_program():
+    """The mysql client runs `\\!` as root inside the target unless told not
+    to; mysql:8.4's client is told, with --system-command=OFF."""
+    from firedrill import mysql
+    needs_docker()
+    with tempfile.TemporaryDirectory() as tmp:
+        dump = pathlib.Path(tmp) / "tampered.sql"
+        dump.write_text(MYSQL_DUMP.replace("USE `shop`;\n", "USE `shop`;\n\\! touch /tmp/escaped\n"))
+        container = mysql.MySQLContainer("mysql", "8.4", dump)
+        container.start()
+        try:
+            container.wait_ready()
+            mysql.restore(container, gzipped=False)
+            escaped = container.exec(["test", "-e", "/tmp/escaped"], user="root")
+        finally:
+            container.teardown()
+    check("the program did not run", escaped.returncode != 0, True)
+
+
+def test_mysql_client_cannot_run_programs():
+    from firedrill import mysql
+    for engine, client, helped, flag in (
+            ("mysql", "mysql", "  --system-command    Enable (by default) or disable", "--system-command=OFF"),
+            ("mariadb", "mariadb", "  --sandbox           Disallow commands", "--sandbox")):
+        for label, listed, expected in (("guarded", helped, flag), ("an older client", "  --batch", "")):
+            box = mysql.MySQLContainer(engine, "8.4", pathlib.Path(__file__))
+            recorded = _Recording({"--help": (0, listed)})
+            box.exec = recorded.exec
+            mysql.restore(box, gzipped=False)
+            script = recorded.calls[-1][0][-1]
+            check(f"{engine}, {label}: {expected or 'no flag'}",
+                  f"| {client} {expected} -h127.0.0.1".replace("  ", " ") in script, True)
+
+
 def main() -> int:
     require_integration = "--require-integration" in sys.argv
 
@@ -2985,7 +3443,7 @@ def main() -> int:
     # A floor, not a target. Edits that replace a range of lines have silently
     # swallowed whole blocks of tests before; the suite then goes green with
     # fewer tests and says nothing.
-    FLOOR = 164
+    FLOOR = 184
     if len(tests) < FLOOR:
         raise SystemExit(
             f"test suite shrank: {len(tests)} < {FLOOR}. An edit probably deleted "

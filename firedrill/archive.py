@@ -296,10 +296,10 @@ def read_plain_header(path: str | pathlib.Path) -> ArchiveHeader:
         # inside its first 64 KB is still a truncated dump, not garbage.
         with path.open("rb") as raw:
             try:
-                head = zlib.decompressobj(wbits=31).decompress(raw.read(1 << 20), 65536)
+                start = zlib.decompressobj(wbits=31).decompress(raw.read(1 << 20), 65536)
             except zlib.error as exc:
                 raise ArchiveError(f"{path} is gzipped but could not be read ({exc})") from None
-        head = head.decode("utf-8", errors="replace")
+        head = start.decode("utf-8", errors="replace")
     else:
         with opener() as text:
             head = text.read(65536)

@@ -68,6 +68,8 @@ class SQLiteTarget:
         self.conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
 
     def sql(self, statement: str, database: str = "main", timeout: int = 300) -> Result:
+        if self.conn is None:
+            return Result(1, "", "the database was never opened")
         try:
             rows = self.conn.execute(statement).fetchall()
         except sqlite3.Error as exc:

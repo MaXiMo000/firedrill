@@ -19,6 +19,7 @@ import re
 
 from . import docker
 from .finding import Finding
+from .restore import timed_out_finding
 
 _HEAD = re.compile(r"^-- (MySQL|MariaDB) dump ")
 _SERVER = re.compile(r"^-- Server version\s+(\d+)\.(\d+)\.\d+(-MariaDB)?", re.M)
@@ -111,19 +112,14 @@ class MySQLContainer(docker.Container):
 
     def _run_argv(self) -> list[str]:
         # By name, never value -- same rule as the Postgres target.
-        return ["docker", "run", "-d", "--name", self.name, "--label", f"{docker.LABEL}=1",
-                "-e", "MYSQL_ROOT_PASSWORD", "-e", "MARIADB_ROOT_PASSWORD",
-                "-v", f"{self.dump}:{docker.DUMP_PATH}:ro", self.image]
+        mount = docker.bind_mount(self.dump, docker.DUMP_PATH) if self.dump else []
+        return [*self._docker_run(), "-e", "MYSQL_ROOT_PASSWORD", "-e", "MARIADB_ROOT_PASSWORD",
+                *mount, self.image]
 
-    def start(self) -> None:
-        env = {"PATH": docker._path(), "HOME": docker._home(),
-               "MYSQL_ROOT_PASSWORD": self.password, "MARIADB_ROOT_PASSWORD": self.password}
-        result = docker._run(self._run_argv(), env=env)
-        if result.returncode != 0:
-            raise docker.TargetError(f"could not start {self.image}: {(result.stderr or '').strip()}")
-        self.started = True
+    def _secrets(self) -> dict[str, str]:
+        return {"MYSQL_ROOT_PASSWORD": self.password, "MARIADB_ROOT_PASSWORD": self.password}
 
-    def shell(self, script: str, timeout: int = 3600):
+    def shell(self, script: str, timeout: float | None = 3600):
         """A command with the client's password in MYSQL_PWD, read inside the
         container from its own environment -- never through argv."""
         # Exported, not prefixed: a prefix applies only to the first command
@@ -152,10 +148,26 @@ class MySQLContainer(docker.Container):
                           timeout=timeout)
 
 
-def restore(container: MySQLContainer, gzipped: bool) -> tuple[int, list[Finding], str]:
+# The client's own switch against a dump that runs programs (`system`, `\!`):
+# --system-command=OFF since MySQL 8.0.40, 8.4.3 and 9.1, --sandbox since
+# MariaDB 10.5.25. An older client refuses the flag, so it is asked first.
+_GUARD = {"mysql": "--system-command=OFF", "mariadb": "--sandbox"}
+
+
+def _guard(container: MySQLContainer) -> str:
+    flag = _GUARD[container.engine]
+    listed = container.shell(f"{container._cmd('mysql')} --help", timeout=60)
+    return flag if flag.split("=")[0] in (listed.stdout or "") else ""
+
+
+def restore(container: MySQLContainer, gzipped: bool,
+            timeout: float | None = None) -> tuple[int, list[Finding], str]:
     reader = "gunzip -c" if gzipped else "cat"
-    result = container.shell(
-        f"{reader} {docker.DUMP_PATH} | {container._cmd('mysql')} -h127.0.0.1 -uroot")
+    client = f"{container._cmd('mysql')} {_guard(container)}".rstrip()
+    result = container.shell(f"{reader} {docker.DUMP_PATH} | {client} -h127.0.0.1 -uroot",
+                             timeout=timeout)
+    if timeout is not None and isinstance(result, docker.TimedOut):
+        return result.returncode, [timed_out_finding(timeout)], ""
     stderr = "\n".join(line for line in (result.stderr or "").splitlines()
                        if "Using a password on the command line" not in line)
     findings = []
@@ -193,9 +205,11 @@ def check_tables(container: MySQLContainer, databases: list[str]) -> list[Findin
     if not databases:
         return []
     listed = container.sql(
-        "select concat('`', table_schema, '`.`', table_name, '`') from information_schema.tables "
+        "select concat('`', replace(table_schema, '`', '``'), '`.`', "
+        "replace(table_name, '`', '``'), '`') from information_schema.tables "
         f"where table_type = 'BASE TABLE' and table_schema in {tuple(databases) + ('',)}")
-    tables = [t for t in (listed.stdout or "").split() if t]
+    # One name per line: a name can hold a space (Northwind's `order details`).
+    tables = [t for t in (listed.stdout or "").splitlines() if t]
     if listed.returncode != 0:
         return [Finding(stage="integrity", rule="TABLE_CHECK_UNRUNNABLE", severity="high",
                         message="could not list the restored tables",
