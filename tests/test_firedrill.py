@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import itertools
 import json
 import time
 import hashlib
@@ -25,6 +26,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import types
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -2977,14 +2979,25 @@ def test_sqlite_empty_database_is_smoke_empty():
 
 # ------------------------------------------------ budgets, daemons, limits --
 
+def _ticking_clock(step: float = 60.0):
+    """drill's clock, `step` seconds further on at every reading. A real clock
+    made duration tests depend on the machine: Windows' timer ticks about every
+    16 ms, so a fast drill measured exactly 0.0 s and never exceeded anything."""
+    ticks = itertools.count(start=0.0, step=step)
+    return mock.patch.object(drill, "time", types.SimpleNamespace(monotonic=lambda: next(ticks)))
+
+
 def test_rto_budget_applies_to_every_engine():
     """The budget was checked at the end of the Postgres path only, so a SQLite
     or MySQL drill passed whatever its budget said."""
     with tempfile.TemporaryDirectory() as tmp:
         db = _sqlite_db(pathlib.Path(tmp) / "app.db")
-        over = drill.run(db, rto_budget=0.0)
-        within = drill.run(db, rto_budget=3600.0)
+        with _ticking_clock():
+            over = drill.run(db, rto_budget=1.0)
+            within = drill.run(db, rto_budget=86400.0)
     check("sqlite: over budget is a finding", _rules(over), ["RTO_EXCEEDED"])
+    check("sqlite: the budget is compared with the measured time",
+          over.total_seconds > 60.0, True)
     check("sqlite: within budget is silent", _rules(within), [])
 
 
@@ -3091,9 +3104,12 @@ def test_a_timed_out_restore_stops_the_drill_unverified():
                 mock.patch.object(docker.Container, "wait_ready"), \
                 mock.patch.object(docker.Container, "teardown") as teardown, \
                 mock.patch.object(docker.Container, "sql", return_value=served), \
-                mock.patch.object(restore, "run_restore", return_value=timed_out):
-            report = drill.run(dump, rto_budget=0.0)
+                mock.patch.object(restore, "run_restore", return_value=timed_out), \
+                _ticking_clock():
+            report = drill.run(dump, rto_budget=1.0)
     check("not verified", (report.verified, report.exit_code), (False, 1))
+    # Over budget by the clock, and still no RTO finding: an unfinished
+    # restore has no recovery time to compare.
     check("only the timeout is reported", _rules(report), ["RESTORE_TIMED_OUT"])
     check("restore did not run to the end", report.stage("restore").status, drill.NOT_RUN)
     check("later rungs did not run", report.stage("smoke").status, drill.NOT_RUN)
