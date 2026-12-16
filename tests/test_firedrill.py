@@ -3360,6 +3360,63 @@ def test_plain_sql_runs_psql_unprivileged_and_restricted():
     check("refusals are not findings", [f.rule for f in got], ["ROLE_ABSENT"])
 
 
+# pg_dump writes its own \restrict key into the file, so a tampered dump can
+# unlock itself before it runs a program. Only a key the dump cannot know helps.
+_TAMPERED_PLAIN = ("--\n-- PostgreSQL database dump\n--\n\n\\restrict abc\n\n"
+                   "-- Dumped from database version 16.15 (Debian 16.15-1.pgdg13+2)\n"
+                   "-- Dumped by pg_dump version 16.15 (Debian 16.15-1.pgdg13+2)\n\n"
+                   "\\unrestrict abc\n\\! touch /tmp/escaped\n\\restrict abc\n"
+                   "CREATE TABLE public.t (id integer);\nCOPY public.t (id) FROM stdin;\n"
+                   + "".join(f"{i}\n" for i in range(100)) + "\\.\n\n"
+                   "--\n-- PostgreSQL database dump complete\n--\n\n\\unrestrict abc\n")
+
+
+def test_integration_a_tampered_plain_dump_runs_no_program():
+    """End to end, on a real postgres:16: the dump's \\! is refused even after
+    it unlocks its own \\restrict, the rows around it still load, the
+    refusals are not reported as a broken backup, and there is no network."""
+    needs_docker()
+    with tempfile.TemporaryDirectory() as tmp:
+        dump = pathlib.Path(tmp) / "tampered.sql"
+        dump.write_text(_TAMPERED_PLAIN)
+        container = docker.Container("16", dump=dump)
+        container.start()
+        try:
+            container.wait_ready()
+            restricted = restore._can_restrict(container)
+            result = restore.run_restore(container, plain=True)
+            escaped = container.exec(["test", "-e", "/tmp/escaped"])
+            rows = container.sql("select count(*) from t", database=restore.TARGET_DB)
+            network = subprocess.run(["docker", "inspect", "-f", "{{.HostConfig.NetworkMode}}",
+                                      container.name], capture_output=True, text=True)
+        finally:
+            container.teardown()
+    check("postgres:16's psql has \\restrict", restricted, True)
+    check("the program did not run", escaped.returncode != 0, True)
+    check("the rows around it loaded", rows.stdout.strip(), "100")
+    check("the refusals are not findings", [f.rule for f in result.findings], [])
+    check("no network", network.stdout.strip(), "none")
+
+
+def test_integration_a_tampered_mysql_dump_runs_no_program():
+    """The mysql client runs `\\!` as root inside the target unless told not
+    to; mysql:8.4's client is told, with --system-command=OFF."""
+    from firedrill import mysql
+    needs_docker()
+    with tempfile.TemporaryDirectory() as tmp:
+        dump = pathlib.Path(tmp) / "tampered.sql"
+        dump.write_text(MYSQL_DUMP.replace("USE `shop`;\n", "USE `shop`;\n\\! touch /tmp/escaped\n"))
+        container = mysql.MySQLContainer("mysql", "8.4", dump)
+        container.start()
+        try:
+            container.wait_ready()
+            mysql.restore(container, gzipped=False)
+            escaped = container.exec(["test", "-e", "/tmp/escaped"], user="root")
+        finally:
+            container.teardown()
+    check("the program did not run", escaped.returncode != 0, True)
+
+
 def test_mysql_client_cannot_run_programs():
     from firedrill import mysql
     for engine, client, helped, flag in (
@@ -3386,7 +3443,7 @@ def main() -> int:
     # A floor, not a target. Edits that replace a range of lines have silently
     # swallowed whole blocks of tests before; the suite then goes green with
     # fewer tests and says nothing.
-    FLOOR = 164
+    FLOOR = 184
     if len(tests) < FLOOR:
         raise SystemExit(
             f"test suite shrank: {len(tests)} < {FLOOR}. An edit probably deleted "
