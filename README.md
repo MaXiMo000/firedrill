@@ -531,6 +531,8 @@ firedrill physical walg --repo DIR --max-age 26h          # and the newest backu
 - **A remote repository** is configured the way the tools are always
   configured -- `PGBACKREST_REPO1_TYPE=s3`, `WALG_S3_PREFIX`, `AWS_*`, and so
   on. Those variables are passed to the container **by name**, never value.
+  A local repository is restored with no network, and gets only the tools'
+  own settings (`PGBACKREST_*`, `WALG_*`, `WALE_*`), never cloud credentials.
 - **It never archives into the repository it checks.** A restored data
   directory carries production's own `archive_command`; started as it is, the
   drill would push WAL into production's archive. The server is started with
@@ -646,6 +648,16 @@ This tool restores databases, so the interlocks are the price of admission:
 - It only ever uses a target it created itself. There is no code path that
   connects to a user-supplied DSN.
 - The backup is bind-mounted **read-only**.
+- **A backup is untrusted input**, and it can run code while it restores: a
+  plain dump's `\!`, `COPY ... FROM PROGRAM`, a `restore_command` in a base
+  backup's config. So every restore container drops all capabilities but the
+  five its image's entrypoint needs and runs with `no-new-privileges`, and a
+  restore from files has no network: no metadata endpoint, nowhere to send
+  anything. psql runs a plain dump as `postgres`, not root, in restricted
+  mode under a key generated for the run, so every backslash command in the
+  dump is refused (psql 13.22, 14.19, 15.14, 16.10, 17.6 and 18 on; older
+  psql still runs inside the sandbox). The MySQL client gets
+  `--system-command=OFF` and MariaDB's `--sandbox` where they have it.
 - No `--dsn` and no `--password` flags. The container password is generated per
   run, passed to Docker by variable *name* so it never enters argv, and never
   written to disk.

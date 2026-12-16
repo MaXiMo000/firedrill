@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import secrets
+import shlex
 import time
 
 from .finding import Finding
@@ -197,6 +199,13 @@ def parse_stderr(stderr: str, exit_code: int) -> tuple[list[Finding], int]:
 # the restore passes `-f -` so the prefix (and line number) is there anyway.
 _PSQL_LINE = re.compile(r"^(?:psql:[^:]*(?::\d+)?:\s*)?(ERROR|FATAL|WARNING):\s*(.*)$", re.I)
 
+# psql in restricted mode refusing a backslash command, and a wrong
+# \unrestrict key. Every pg_dump since the August 2025 releases opens with its
+# own \restrict and closes with \unrestrict, both refused under the restore's
+# key, so these are expected -- and a refused command left nothing unrestored.
+_REFUSED = ("backslash commands are restricted; only \\unrestrict is allowed",
+            "\\unrestrict: wrong key")
+
 
 def parse_psql_stderr(stderr: str) -> list[Finding]:
     """Findings from psql restoring a plain-SQL dump. Pure, like
@@ -214,6 +223,8 @@ def parse_psql_stderr(stderr: str) -> list[Finding]:
         if not line:
             continue
         m = _PSQL_LINE.match(line)
+        if m and m.group(2).strip() in _REFUSED:
+            continue
         if m:
             level, message = m.group(1).upper(), m.group(2).strip()
         elif line.lower().startswith(("gzip:", "gunzip:")):
@@ -348,20 +359,39 @@ def run_restore(container, jobs: int = 1, tier: str = "full",
     )
 
 
+def _can_restrict(container) -> bool:
+    """Whether the image's psql has \\restrict: 13.22, 14.19, 15.14, 16.10,
+    17.6, 18 and later. Asked of psql itself, not read off a version string."""
+    return container.exec(["psql", "-U", "postgres", "-X", "-q",
+                           "-c", "\\restrict probe", "-c", "\\unrestrict probe"],
+                          timeout=60).returncode == 0
+
+
 def _restore_plain(container, gzipped: bool, timeout: float | None = None) -> RestoreResult:
     """psql, not pg_restore: plain SQL is a script. ON_ERROR_STOP=0 so one
     failed statement doesn't hide every later one -- the same carry-on
     behaviour pg_restore has -- and -o /dev/null because the script's own
     SELECTs (set_config) print rows nobody needs. The exit code is then
-    derived from the findings, since psql's own says nothing."""
+    derived from the findings, since psql's own says nothing.
+
+    A script can also run psql's own commands, and \\! runs a program. So
+    psql runs as postgres, not root, and where it can, in restricted mode
+    (PostgreSQL's fix for CVE-2025-8714) under a key the dump cannot know:
+    every backslash command is refused. COPY data is not a command, and loads."""
     from .docker import DUMP_PATH, TimedOut
 
-    psql = f"psql -U postgres -X -q -v ON_ERROR_STOP=0 -o /dev/null -d {TARGET_DB} -f -"
+    argv = ["psql", "-U", "postgres", "-X", "-q", "-v", "ON_ERROR_STOP=0",
+            "-o", "/dev/null", "-d", TARGET_DB]
+    if _can_restrict(container):
+        argv += ["-c", f"\\restrict {secrets.token_hex(16)}"]
+    psql = shlex.join([*argv, "-f", "-"])
     reader = "gunzip -c" if gzipped else "cat"
     start = time.monotonic()
-    # As root, like every pg_restore call: this is the step that reads the
-    # mounted backup, which the container's postgres uid often can't.
-    result = container.exec(["sh", "-c", f"{reader} {DUMP_PATH} | {psql}"],
+    # The reader runs as root, like every pg_restore call: it is the step that
+    # reads the mounted backup, which the container's postgres uid often
+    # can't. gosu -- what the image's own entrypoint steps down with -- then
+    # hands the stream to psql as postgres.
+    result = container.exec(["sh", "-c", f"{reader} {DUMP_PATH} | gosu postgres {psql}"],
                             timeout=timeout, user="root")
     seconds = time.monotonic() - start
     if isinstance(result, TimedOut):

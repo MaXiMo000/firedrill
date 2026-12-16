@@ -3098,7 +3098,7 @@ class _TimingOut:
         self.limits = []
 
     def exec(self, argv, timeout=3600, user="postgres"):
-        if argv[0] == "createdb":
+        if argv[0] in ("createdb", "psql"):  # psql: the \restrict probe
             return subprocess.CompletedProcess(argv, 0, "", "")
         self.limits.append(timeout)
         if self.natural:
@@ -3164,6 +3164,125 @@ def test_restore_timeout_setting():
             check(f"{bad} refused", "accepted", "refused")
         except config.ConfigError:
             check(f"{bad} refused", "refused", "refused")
+
+
+# ----------------------------------------------------------------- sandbox --
+# A backup is untrusted input that can run code while it restores. These pin
+# what that code finds: no network, no spare privileges, nothing to borrow.
+
+def _flag_values(argv, flag):
+    return [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == flag]
+
+
+def test_restore_containers_are_sandboxed():
+    import csv
+    import os
+    from firedrill import mysql, physical, pitr
+    with tempfile.TemporaryDirectory() as tmp:
+        # -v split on ':', so this name could not be mounted at all.
+        dump = pathlib.Path(tmp) / 'nightly-12:00,"v2".dump'
+        dump.write_text("-- MySQL dump\n")
+        env = {"AWS_SECRET_ACCESS_KEY": "s", "GOOGLE_APPLICATION_CREDENTIALS": "/k.json",
+               "PGBACKREST_REPO1_CIPHER_PASS": "p", "WALG_FILE_PREFIX": "/r"}
+        with mock.patch.dict(os.environ, env):
+            local = physical.PhysicalContainer("16", "img", "true", pathlib.Path(tmp))._run_argv()
+            remote = physical.PhysicalContainer("16", "img", "true", None)._run_argv()
+        started = {
+            "postgres": docker.Container("16", dump=dump)._run_argv(),
+            "mysql": mysql.MySQLContainer("mysql", "8.4", dump)._run_argv(),
+            "pitr": pitr.RecoveryContainer("16", pathlib.Path(tmp), pathlib.Path(tmp),
+                                           "2026-01-01 00:00:00")._run_argv(),
+            "physical, local repository": local,
+        }
+        for label, argv in started.items():
+            check(f"{label}: no network", _flag_values(argv, "--network"), ["none"])
+            check(f"{label}: every capability dropped", _flag_values(argv, "--cap-drop"), ["ALL"])
+            check(f"{label}: only the entrypoints' own back",
+                  sorted(_flag_values(argv, "--cap-add")),
+                  ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"])
+            check(f"{label}: no new privileges", _flag_values(argv, "--security-opt"),
+                  ["no-new-privileges"])
+            check(f"{label}: --mount, never -v", ("-v" in argv, bool(_flag_values(argv, "--mount"))),
+                  (False, True))
+            for spec in _flag_values(argv, "--mount"):
+                check(f"{label}: read-only", next(csv.reader([spec]))[-1], "readonly")
+        # Docker reads --mount as CSV: the comma and quotes must survive it.
+        mounted = next(csv.reader(_flag_values(started["mysql"], "--mount")))
+        check("an awkward name mounts whole", mounted[1], f"source={dump.resolve()}")
+
+        passed = set(_flag_values(local, "-e"))
+        check("local: the tools' settings are passed",
+              {"PGBACKREST_REPO1_CIPHER_PASS", "WALG_FILE_PREFIX"} <= passed, True)
+        check("local: no cloud credentials",
+              passed & {"AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS"}, set())
+        # A remote repository is fetched over the network, with its credentials
+        # -- by name -- and still with no spare privileges.
+        check("remote: networked", _flag_values(remote, "--network"), [])
+        check("remote: credentials passed by name",
+              {"AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS"} <= set(_flag_values(remote, "-e")),
+              True)
+        check("remote: values never in argv", "s" in remote or "/k.json" in remote, False)
+        check("remote: still unprivileged", _flag_values(remote, "--cap-drop"), ["ALL"])
+
+
+class _Recording:
+    """A target that records its commands. `answers` maps text in a command
+    line to its (returncode, stdout); anything else succeeds silently."""
+
+    def __init__(self, answers=None):
+        self.answers = answers or {}
+        self.calls = []
+
+    def exec(self, argv, timeout=3600, user="postgres"):
+        self.calls.append((argv, user))
+        line = " ".join(argv)
+        code, out = next((v for k, v in self.answers.items() if k in line), (0, ""))
+        return subprocess.CompletedProcess(argv, code, out, "")
+
+
+def test_plain_sql_runs_psql_unprivileged_and_restricted():
+    """psql runs a plain dump's backslash commands, and \\! runs a program. The
+    mounted file is read as root; psql runs as postgres, in restricted mode
+    under a key the dump cannot know whenever its psql has \\restrict."""
+    box = _Recording()
+    restore.run_restore(box, plain=True)
+    (script, user), = [(argv[-1], user) for argv, user in box.calls if argv[0] == "sh"]
+    check("the reader is root, psql is postgres", (user, "| gosu postgres psql " in script),
+          ("root", True))
+    key = re.search(r"-c '\\restrict ([0-9a-f]{32})'", script)
+    check("restricted under a random key", bool(key), True)
+    again = _Recording()
+    restore.run_restore(again, plain=True)
+    check("a new key every run", bool(key) and key.group(1) not in again.calls[-1][0][-1], True)
+
+    old = _Recording({"\\restrict probe": (1, "")})   # psql before 16.10 has no \restrict
+    restore.run_restore(old, plain=True)
+    script = old.calls[-1][0][-1]
+    check("an older psql still runs as postgres, unrestricted",
+          ("| gosu postgres psql " in script, "restrict" in script), (True, False))
+
+    # Under the restore's key, pg_dump's own \restrict and \unrestrict lines
+    # are refused. Expected, so not findings; a real error beside them still is.
+    got = restore.parse_psql_stderr(
+        "psql:<stdin>:5: error: backslash commands are restricted; only \\unrestrict is allowed\n"
+        'psql:<stdin>:40: ERROR:  role "appuser" does not exist\n'
+        "psql:<stdin>:90: error: \\unrestrict: wrong key\n")
+    check("refusals are not findings", [f.rule for f in got], ["ROLE_ABSENT"])
+
+
+def test_mysql_client_cannot_run_programs():
+    from firedrill import mysql
+    for engine, client, helped, flag in (
+            ("mysql", "mysql", "  --system-command    Enable (by default) or disable", "--system-command=OFF"),
+            ("mariadb", "mariadb", "  --sandbox           Disallow commands", "--sandbox")):
+        for label, listed, expected in (("guarded", helped, flag), ("an older client", "  --batch", "")):
+            box = mysql.MySQLContainer(engine, "8.4", pathlib.Path(__file__))
+            recorded = _Recording({"--help": (0, listed)})
+            box.exec = recorded.exec
+            mysql.restore(box, gzipped=False)
+            script = recorded.calls[-1][0][-1]
+            check(f"{engine}, {label}: {expected or 'no flag'}",
+                  f"| {client} {expected} -h127.0.0.1".replace("  ", " ") in script, True)
 
 
 def main() -> int:

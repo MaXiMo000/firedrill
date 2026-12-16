@@ -112,9 +112,8 @@ class MySQLContainer(docker.Container):
 
     def _run_argv(self) -> list[str]:
         # By name, never value -- same rule as the Postgres target.
-        return ["docker", "run", "-d", "--name", self.name, "--label", f"{docker.LABEL}=1",
-                "-e", "MYSQL_ROOT_PASSWORD", "-e", "MARIADB_ROOT_PASSWORD",
-                "-v", f"{self.dump}:{docker.DUMP_PATH}:ro", self.image]
+        return [*self._docker_run(), "-e", "MYSQL_ROOT_PASSWORD", "-e", "MARIADB_ROOT_PASSWORD",
+                *docker.bind_mount(self.dump, docker.DUMP_PATH), self.image]
 
     def _secrets(self) -> dict[str, str]:
         return {"MYSQL_ROOT_PASSWORD": self.password, "MARIADB_ROOT_PASSWORD": self.password}
@@ -148,12 +147,24 @@ class MySQLContainer(docker.Container):
                           timeout=timeout)
 
 
+# The client's own switch against a dump that runs programs (`system`, `\!`):
+# --system-command=OFF since MySQL 8.0.40, 8.4.3 and 9.1, --sandbox since
+# MariaDB 10.5.25. An older client refuses the flag, so it is asked first.
+_GUARD = {"mysql": "--system-command=OFF", "mariadb": "--sandbox"}
+
+
+def _guard(container: MySQLContainer) -> str:
+    flag = _GUARD[container.engine]
+    listed = container.shell(f"{container._cmd('mysql')} --help", timeout=60)
+    return flag if flag.split("=")[0] in (listed.stdout or "") else ""
+
+
 def restore(container: MySQLContainer, gzipped: bool,
             timeout: float | None = None) -> tuple[int, list[Finding], str]:
     reader = "gunzip -c" if gzipped else "cat"
-    result = container.shell(
-        f"{reader} {docker.DUMP_PATH} | {container._cmd('mysql')} -h127.0.0.1 -uroot",
-        timeout=timeout)
+    client = f"{container._cmd('mysql')} {_guard(container)}".rstrip()
+    result = container.shell(f"{reader} {docker.DUMP_PATH} | {client} -h127.0.0.1 -uroot",
+                             timeout=timeout)
     if isinstance(result, docker.TimedOut):
         return result.returncode, [timed_out_finding(timeout)], ""
     stderr = "\n".join(line for line in (result.stderr or "").splitlines()

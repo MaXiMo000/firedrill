@@ -16,6 +16,10 @@ Safety notes, because this is the module that could hurt someone:
   report even by accident.
 * The dump is bind-mounted read-only. "Never writes to the source" is then a
   property of the mount rather than a promise about our own code.
+* Every container is sandboxed: all capabilities dropped but the few the
+  images' own entrypoints need, no-new-privileges, and -- for a restore from
+  files -- no network. A backup is untrusted input that can run code while it
+  restores, and that code should find nothing to reach.
 """
 
 from __future__ import annotations
@@ -38,6 +42,22 @@ CONTAINER_PREFIX = "firedrill-"
 DUMP_PATH = "/firedrill/dump"
 
 DEFAULT_READY_TIMEOUT = 120
+
+# The capabilities the images' root entrypoints use to prepare the data
+# directory and step down to the database user with gosu, which are also what
+# lets root inside read a mounted backup whatever its owner. Nothing else, and
+# no-new-privileges so nothing in the container can gain more.
+UNPRIVILEGED = [
+    "--cap-drop", "ALL",
+    "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER",
+    "--cap-add", "SETGID", "--cap-add", "SETUID",
+    "--security-opt", "no-new-privileges",
+]
+
+# A restore from files needs no network. Code a tampered backup runs during
+# the restore -- psql's \!, COPY ... FROM PROGRAM, a restore_command in the
+# backup's own config -- then has nowhere to send anything.
+SANDBOX = ["--network", "none", *UNPRIVILEGED]
 
 
 class DockerUnavailable(Exception):
@@ -136,6 +156,15 @@ def image_for(major: str, flavour: str = "") -> str:
     return f"postgres:{major}{flavour}"
 
 
+def bind_mount(source: pathlib.Path, target: str) -> list[str]:
+    """A read-only bind mount. --mount, not -v: -v splits on ':', so a backup
+    named `nightly-12:00.dump` could not be mounted. --mount reads its value
+    as CSV, so a field holding a comma or a quote is quoted."""
+    fields = ("type=bind", f"source={source}", f"target={target}", "readonly")
+    return ["--mount", ",".join(
+        '"' + f.replace('"', '""') + '"' if "," in f or '"' in f else f for f in fields)]
+
+
 class Container:
     """A disposable, version-matched Postgres. Use as a context manager."""
 
@@ -159,21 +188,26 @@ class Container:
     def __exit__(self, *exc) -> None:
         self.teardown()
 
+    def _docker_run(self, network: bool = False) -> list[str]:
+        """How every target starts: named and labelled, so teardown and
+        `firedrill clean` find it, and sandboxed. `network` is only for a
+        restore that has to fetch its backup."""
+        return ["docker", "run", "-d", "--name", self.name, "--label", f"{LABEL}=1",
+                *(UNPRIVILEGED if network else SANDBOX)]
+
     def _run_argv(self) -> list[str]:
         """The `docker run` command. A seam, so a subclass can start the same
         image a different way -- pitr.RecoveryContainer seeds PGDATA from a base
         backup instead of letting the entrypoint run initdb."""
         args = [
-            "docker", "run", "-d",
-            "--name", self.name,
-            "--label", f"{LABEL}=1",
+            *self._docker_run(),
             # Value omitted on purpose: docker reads it from our environment
             # instead of taking it through argv. See the module docstring.
             "-e", "POSTGRES_PASSWORD",
             "-e", "POSTGRES_INITDB_ARGS=--data-checksums",
         ]
         if self.dump is not None:
-            args += ["-v", f"{self.dump}:{DUMP_PATH}:ro"]
+            args += bind_mount(self.dump, DUMP_PATH)
         args.append(self.image)
         return args
 

@@ -14,8 +14,9 @@ Safety, because a physical restore carries production's own configuration:
   into production's backup repository. Started as-is, the drill would write
   into the very archive it is checking. `-c archive_mode=off` on the server's
   command line outranks every file.
-* A local repository is mounted read-only. A remote one (S3, GCS, Azure) is
-  reached with credentials passed to the container by *name*, never value.
+* A local repository is mounted read-only and restored with no network and
+  no cloud credentials. A remote one (S3, GCS, Azure) is reached with
+  credentials passed to the container by *name*, never value.
 * Nothing is published: no port, same as every other target.
 """
 
@@ -39,9 +40,10 @@ WALG_VERSION = "v3.0.9"
 WALG_URL = f"https://github.com/wal-g/wal-g/releases/download/{WALG_VERSION}/wal-g-pg-22.04-amd64"
 WALG_SHA256 = "d6795c663894d836ba20840bffe8970aed81bbe25d3151bd4951f6f9c362def9"
 
-# Environment the tools read their repository settings and cloud
-# credentials from. Passed through by name only.
-_PASS_THROUGH = ("PGBACKREST_", "WALG_", "WALE_", "AWS_", "GOOGLE_", "AZURE_", "GCS_")
+# Environment the tools read their settings from, passed by name only. Only a
+# remote repository is also handed the cloud SDKs' credentials.
+_TOOL_SETTINGS = ("PGBACKREST_", "WALG_", "WALE_")
+_CLOUD_CREDENTIALS = ("AWS_", "GOOGLE_", "AZURE_", "GCS_")
 
 REPO_MOUNT = "/firedrill/repo"
 
@@ -228,13 +230,14 @@ class PhysicalContainer(docker.Container):
         self.repo = pathlib.Path(repo).resolve() if repo else None
 
     def _run_argv(self) -> list[str]:
-        args = ["docker", "run", "-d", "--name", self.name, "--label", "firedrill=1",
-                "-e", "POSTGRES_PASSWORD"]
+        remote = self.repo is None
+        args = [*self._docker_run(network=remote), "-e", "POSTGRES_PASSWORD"]
+        passed = _TOOL_SETTINGS + _CLOUD_CREDENTIALS if remote else _TOOL_SETTINGS
         for name in sorted(os.environ):
-            if name.startswith(_PASS_THROUGH):
+            if name.startswith(passed):
                 args += ["-e", name]   # by name: the value never enters argv
-        if self.repo is not None:
-            args += ["-v", f"{self.repo}:{REPO_MOUNT}:ro"]
+        if not remote:
+            args += docker.bind_mount(self.repo, REPO_MOUNT)
         return args + ["--entrypoint", "bash", self.image, "-c", self.script]
 
 

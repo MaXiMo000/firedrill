@@ -139,12 +139,11 @@ class RecoveryContainer(docker.Container):
         # Mounted read-only, like the dump: "never writes to the source" stays a
         # property of the mount rather than a promise about our own code.
         return [
-            "docker", "run", "-d", "--name", self.name,
-            "--label", "firedrill=1",
+            *self._docker_run(),
             # By name, never by value: /proc/*/cmdline is world-readable.
             "-e", "POSTGRES_PASSWORD",
-            "-v", f"{self.base}:/seed:ro",
-            "-v", f"{self.wal}:/wal:ro",
+            *docker.bind_mount(self.base, "/seed"),
+            *docker.bind_mount(self.wal, "/wal"),
             "--entrypoint", "bash",
             self.image,
             "-c", _SEED.format(target=self.target),
