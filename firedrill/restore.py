@@ -129,11 +129,11 @@ def parse_stderr(stderr: str, exit_code: int) -> tuple[list[Finding], int]:
             continue
 
         error = _ERROR_LINE.match(line)
-        warning = _WARNING_LINE.match(line)
-        if not (error or warning):
+        match = error or _WARNING_LINE.match(line)
+        if match is None:
             continue
 
-        message = (error or warning).group(1).strip()
+        message = match.group(1).strip()
         hit = classify(message)
         if hit:
             rule, severity, fix = hit
@@ -348,7 +348,7 @@ def run_restore(container, jobs: int = 1, tier: str = "full",
         # postgres uid inside frequently cannot.
         result = restore_pass(argv)
     seconds = time.monotonic() - start
-    if isinstance(result, TimedOut):
+    if timeout is not None and isinstance(result, TimedOut):
         return _timed_out_result(timeout, seconds)
 
     findings, errors_ignored = parse_stderr(result.stderr or "", result.returncode)
@@ -394,7 +394,7 @@ def _restore_plain(container, gzipped: bool, timeout: float | None = None) -> Re
     result = container.exec(["sh", "-c", f"{reader} {DUMP_PATH} | gosu postgres {psql}"],
                             timeout=timeout, user="root")
     seconds = time.monotonic() - start
-    if isinstance(result, TimedOut):
+    if timeout is not None and isinstance(result, TimedOut):
         return _timed_out_result(timeout, seconds)
     findings = parse_psql_stderr(result.stderr or "")
     failed = result.returncode != 0 or any(f.severity in ("high", "critical") for f in findings)

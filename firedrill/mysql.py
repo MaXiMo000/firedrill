@@ -112,8 +112,9 @@ class MySQLContainer(docker.Container):
 
     def _run_argv(self) -> list[str]:
         # By name, never value -- same rule as the Postgres target.
+        mount = docker.bind_mount(self.dump, docker.DUMP_PATH) if self.dump else []
         return [*self._docker_run(), "-e", "MYSQL_ROOT_PASSWORD", "-e", "MARIADB_ROOT_PASSWORD",
-                *docker.bind_mount(self.dump, docker.DUMP_PATH), self.image]
+                *mount, self.image]
 
     def _secrets(self) -> dict[str, str]:
         return {"MYSQL_ROOT_PASSWORD": self.password, "MARIADB_ROOT_PASSWORD": self.password}
@@ -165,7 +166,7 @@ def restore(container: MySQLContainer, gzipped: bool,
     client = f"{container._cmd('mysql')} {_guard(container)}".rstrip()
     result = container.shell(f"{reader} {docker.DUMP_PATH} | {client} -h127.0.0.1 -uroot",
                              timeout=timeout)
-    if isinstance(result, docker.TimedOut):
+    if timeout is not None and isinstance(result, docker.TimedOut):
         return result.returncode, [timed_out_finding(timeout)], ""
     stderr = "\n".join(line for line in (result.stderr or "").splitlines()
                        if "Using a password on the command line" not in line)

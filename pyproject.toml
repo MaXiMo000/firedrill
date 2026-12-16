@@ -67,6 +67,23 @@ ignore = ["E501", "S603", "S607"]
 "firedrill/demo.py" = ["S608"]
 "firedrill/mysql.py" = ["S608"]
 
+[tool.mypy]
+python_version = "3.10"
+files = ["firedrill"]
+
+[[tool.mypy.overrides]]
+# The optional s3 extra; imported only when an s3 source is used.
+module = ["boto3", "boto3.*", "botocore.*"]
+ignore_missing_imports = true
+
+[tool.coverage.run]
+source = ["firedrill"]
+branch = true
+
+[tool.coverage.report]
+skip_covered = true
+fail_under = 60
+
 [tool.pytest.ini_options]
 # tests/corpus holds backup fixtures (including symlinks), not tests.
 norecursedirs = [".*", "build", "dist", "*.egg", "venv", "corpus"]

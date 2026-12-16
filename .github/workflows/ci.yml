@@ -20,8 +20,10 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.13"
-      - run: pip install ruff==0.16.8
+      - run: pip install ruff==0.16.8 mypy==2.4.1 types-PyYAML==6.0.12.20261215
       - run: ruff check .
+      # Settings in pyproject.toml: the package, checked as Python 3.10.
+      - run: mypy
 
   test:
     runs-on: ${{ matrix.os }}
@@ -48,9 +50,15 @@ jobs:
 
       # Linux runners can run Linux containers, so the restore tests MUST run
       # there and --require-integration fails the build if any of them skipped.
-      - name: Full suite, integration required
+      # Measured here, where every test runs: a coverage figure from a run
+      # that skipped the container tests would describe a different suite.
+      # The floor is fail_under in pyproject.toml.
+      - name: Full suite, integration required, with coverage
         if: runner.os == 'Linux'
-        run: python tests/test_firedrill.py --require-integration
+        run: |
+          python -m pip install --disable-pip-version-check coverage==7.18.0
+          python -m coverage run tests/test_firedrill.py --require-integration
+          python -m coverage report
 
       # Windows and macOS runners cannot run Linux containers, so the container
       # tests genuinely cannot execute. They skip by name and are counted --

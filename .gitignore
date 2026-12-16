@@ -4,6 +4,9 @@ dist/
 build/
 *.egg-info/
 .venv/
+.mypy_cache/
+.coverage
+htmlcov/
 tests/corpus/
 *.dump
 

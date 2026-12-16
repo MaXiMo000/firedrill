@@ -672,7 +672,26 @@ See `SECURITY.md`.
 ```bash
 python tests/make_corpus.py                       # build the broken-backup corpus
 python tests/test_firedrill.py --require-integration
+ruff check . && mypy                              # lint, and type-check the package
+python -m coverage run tests/test_firedrill.py && python -m coverage report
 ```
+
+| file | does |
+|---|---|
+| `firedrill/cli.py` | the command line |
+| `firedrill/drill.py` | runs a drill: one function per stage, and the report it builds |
+| `firedrill/sources.py` | fetches the backup: local path, HTTPS, S3, or a fresh `pg_dump` |
+| `firedrill/archive.py` | reads a dump's version and format from its own header |
+| `firedrill/docker.py` | the disposable, sandboxed target container |
+| `firedrill/restore.py` | runs `pg_restore` or `psql` and classifies what it printed |
+| `firedrill/ladder.py` | the rungs after the restore: structure, volume, semantics, integrity |
+| `firedrill/mysql.py`, `sqlite.py` | the MySQL/MariaDB and SQLite engines |
+| `firedrill/physical.py`, `pitr.py` | pgBackRest/WAL-G restores, and point-in-time recovery |
+| `firedrill/config.py` | `firedrill.yml`, validated |
+| `firedrill/finding.py` | the one finding model, and redaction |
+| `firedrill/report.py`, `history.py`, `notify.py` | human/JSON/JUnit output, the trend file, webhooks |
+| `firedrill/demo.py` | `firedrill demo` |
+| `tests/` | the suite, plus the scripts that build its corpus from real containers |
 
 The corpus is generated from real containers, never hand-edited. Findings are
 asserted in **both directions** — a false positive fails the build exactly as

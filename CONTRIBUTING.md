@@ -7,13 +7,14 @@ Bug reports and pull requests are welcome.
 ```bash
 git clone https://github.com/MaXiMo000/firedrill
 cd firedrill
-python -m pip install -e ".[s3]" ruff==0.16.8
+python -m pip install -e ".[s3]" ruff==0.16.8 mypy==2.4.1 types-PyYAML coverage
 ```
 
 ## Before opening a pull request
 
 ```bash
 ruff check .
+mypy
 python tests/test_firedrill.py
 ```
 

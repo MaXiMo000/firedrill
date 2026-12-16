@@ -119,7 +119,7 @@ def pgbackrest_backup(repo: pathlib.Path, stanza: str | None, before=None) -> di
     current = _ini_section(text, "backup:current")
     if not major or not current:
         raise PhysicalError(f"{info_path} lists no backups")
-    sets = current.items()
+    sets = list(current.items())
     if before is not None:
         # pgBackRest restores from the newest set that stopped before the
         # target; report that one, and refuse when there is none.
@@ -236,7 +236,7 @@ class PhysicalContainer(docker.Container):
         for name in sorted(os.environ):
             if name.startswith(passed):
                 args += ["-e", name]   # by name: the value never enters argv
-        if not remote:
+        if self.repo is not None:
             args += docker.bind_mount(self.repo, REPO_MOUNT)
         return args + ["--entrypoint", "bash", self.image, "-c", self.script]
 
